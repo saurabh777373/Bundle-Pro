@@ -39,6 +39,18 @@ CREATE TABLE IF NOT EXISTS payments (
     created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS payments_user_idx ON payments(user_id);
+
+CREATE TABLE IF NOT EXISTS invite_links (
+    id          SERIAL PRIMARY KEY,
+    user_id     BIGINT NOT NULL REFERENCES users(telegram_id),
+    invite_link TEXT NOT NULL UNIQUE,
+    kind        TEXT NOT NULL DEFAULT 'initial',   -- initial | replacement | manual | paid
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    expires_at  TIMESTAMPTZ NOT NULL,
+    used_by     BIGINT,
+    used_at     TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS invite_links_user_idx ON invite_links(user_id);
 """
 
 DEFAULT_SETTINGS = {
@@ -167,3 +179,45 @@ async def basic_stats() -> dict:
         """
     )
     return dict(row)
+
+
+# ---------- settings ----------
+async def get_setting(key: str, default: str = "") -> str:
+    v = await pool.fetchval("SELECT value FROM settings WHERE key = $1", key)
+    return v if v is not None else default
+
+
+# ---------- invite links ----------
+async def save_link(user_id, invite_link, kind, expires_at) -> None:
+    await pool.execute(
+        "INSERT INTO invite_links (user_id, invite_link, kind, expires_at) VALUES ($1, $2, $3, $4)",
+        user_id, invite_link, kind, expires_at,
+    )
+
+
+async def active_link(user_id: int):
+    """Latest link for this user that is not used and not expired."""
+    return await pool.fetchrow(
+        """
+        SELECT * FROM invite_links
+        WHERE user_id = $1 AND used_by IS NULL AND expires_at > now()
+        ORDER BY created_at DESC LIMIT 1
+        """,
+        user_id,
+    )
+
+
+async def mark_link_used(invite_link: str, joined_user_id: int):
+    """Returns the link row (with its owner) if we know this link, else None."""
+    return await pool.fetchrow(
+        """
+        UPDATE invite_links SET used_by = $2, used_at = now()
+        WHERE invite_link = $1 AND used_by IS NULL
+        RETURNING *
+        """,
+        invite_link, joined_user_id,
+    )
+
+
+async def user_exists(user_id: int) -> bool:
+    return bool(await pool.fetchval("SELECT 1 FROM users WHERE telegram_id = $1", user_id))

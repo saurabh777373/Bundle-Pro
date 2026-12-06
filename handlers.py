@@ -1,4 +1,5 @@
 import html
+import logging
 from datetime import timezone, timedelta
 
 from aiogram import Router, F, Bot
@@ -9,7 +10,9 @@ from aiogram.types import (
 )
 from config import settings
 import db
+import links
 
+log = logging.getLogger(__name__)
 router = Router()
 router.message.filter(F.chat.type == "private")
 
@@ -74,16 +77,24 @@ async def cmd_plans(message: Message):
 
 
 @router.message(Command("myplan"))
-async def cmd_myplan(message: Message):
+async def cmd_myplan(message: Message, bot: Bot):
     await db.upsert_user(message.from_user)
     paid = await db.current_plan_payment(message.from_user.id)
     if paid:
+        joined = await links.is_member(bot, message.from_user.id)
+        kb = None
+        if not joined:
+            kb = InlineKeyboardMarkup(inline_keyboard=[[
+                InlineKeyboardButton(text="🔗 Get my access link", callback_data="getlink")
+            ]])
         await message.answer(
             "<b>Your plan</b>\n"
             f"Plan: {html.escape(paid['plan_name'])}\n"
             "Status: ✅ <b>Lifetime, Active</b>\n"
             f"Purchased: {fmt_date(paid['created_at'])}\n"
-            f"Paid: {paid['amount_stars']} ⭐"
+            f"Paid: {paid['amount_stars']} ⭐\n"
+            f"Channel: {'✅ Joined' if joined else '⏳ Not joined yet'}",
+            reply_markup=kb,
         )
         return
     plans = await db.active_plans()
@@ -174,9 +185,28 @@ async def on_paid(message: Message, bot: Bot):
     await message.answer(
         "✅ <b>Payment successful!</b>\n\n"
         f"Receipt #{payment_id} - {sp.total_amount} ⭐\n"
-        "Send /myplan any time to see your plan.\n\n"
-        "🔗 Your private access link is being set up and arrives in the next update."
+        "Send /myplan any time to see your plan."
     )
+
+    try:
+        await links.send_link(bot, user.id, "initial")
+    except Exception as e:
+        log.exception("Could not create invite link for %s", user.id)
+        await message.answer(
+            "We received your payment, but could not create your link automatically. "
+            "Our team has been alerted. Please send /help and contact support."
+        )
+        try:
+            await bot.send_message(
+                settings.owner_id,
+                f"⚠️ Link creation FAILED for user <code>{user.id}</code> after payment #{payment_id}.\n"
+                f"Error: {html.escape(str(e))}\n"
+                "Check the bot is a channel admin with 'Invite users' permission, "
+                f"then run /sendlink {user.id}",
+            )
+        except Exception:
+            pass
+        return
 
     try:
         uname = f"@{user.username}" if user.username else "no username"
@@ -189,10 +219,39 @@ async def on_paid(message: Message, bot: Bot):
         pass
 
 
+@router.callback_query(F.data == "getlink")
+async def cb_getlink(call: CallbackQuery, bot: Bot):
+    uid = call.from_user.id
+    if not await db.current_plan_payment(uid):
+        await call.answer("You need to buy the plan first.", show_alert=True)
+        return
+    if await links.is_member(bot, uid):
+        await call.answer("You're already a member of the channel.", show_alert=True)
+        return
+    await call.answer()
+    try:
+        # Stage 4 adds the free / paid replacement rules. For now: re-send a valid link, or make a new one.
+        await links.send_link(bot, uid, "replacement", reuse=True)
+    except Exception as e:
+        log.exception("Link creation failed for %s", uid)
+        await call.message.answer("Sorry, we couldn't create your link right now. Please contact support via /help.")
+        try:
+            await bot.send_message(settings.owner_id, f"⚠️ Link creation failed for <code>{uid}</code>: {html.escape(str(e))}")
+        except Exception:
+            pass
+
+
 # ---------------- owner ----------------
 @router.message(Command("admin"), OWNER)
-async def cmd_admin(message: Message):
+async def cmd_admin(message: Message, bot: Bot):
     s = await db.basic_stats()
+    try:
+        me = await bot.get_me()
+        cm = await bot.get_chat_member(settings.channel_id, me.id)
+        ok = cm.status == "administrator" and getattr(cm, "can_invite_users", False)
+        chan = "✅ admin, can invite" if ok else f"❌ status: {cm.status} (needs admin with 'Invite users')"
+    except Exception as e:
+        chan = f"❌ cannot access channel ({html.escape(str(e))})"
     lines = [
         "<b>Owner panel</b>",
         f"Total users: <b>{s['total']}</b>  (new today: {s['today']})",
@@ -200,6 +259,7 @@ async def cmd_admin(message: Message):
         f"Revenue: <b>{s['revenue']} ⭐</b>",
         f"Blocked the bot: {s['blocked']}",
         f"Channel ID in use: <code>{settings.channel_id}</code>",
+        f"Bot channel access: {chan}",
         "",
         "<b>Last 5 payments</b>",
     ]
@@ -209,7 +269,7 @@ async def cmd_admin(message: Message):
     for p in recent:
         who = f"@{p['username']}" if p["username"] else html.escape(p["first_name"] or str(p["telegram_id"]))
         lines.append(f"#{p['id']} - {who} - {p['amount_stars']} ⭐ - {p['status']} - {fmt_date(p['created_at'])}")
-    lines += ["", "Testing tools:", "/setprice &lt;plan_id&gt; &lt;stars&gt;", "/refund &lt;payment_id&gt;"]
+    lines += ["", "Testing tools:", "/setprice &lt;plan_id&gt; &lt;stars&gt;", "/refund &lt;payment_id&gt;", "/sendlink &lt;user_id&gt;"]
     await message.answer("\n".join(lines))
 
 
@@ -246,6 +306,42 @@ async def cmd_refund(message: Message, command: CommandObject, bot: Bot):
         return
     await db.mark_refunded(payment_id)
     await message.answer(f"✅ Payment #{payment_id} refunded ({p['amount_stars']} ⭐ returned to the user).")
+
+
+@router.message(Command("sendlink"), OWNER)
+async def cmd_sendlink(message: Message, command: CommandObject, bot: Bot):
+    try:
+        uid = int(command.args)
+    except Exception:
+        await message.answer("Usage: /sendlink &lt;user_id&gt;  (sends a free link)")
+        return
+    if not await db.user_exists(uid):
+        await message.answer("That user has never started the bot.")
+        return
+    try:
+        await links.send_link(bot, uid, "manual")
+    except Exception as e:
+        await message.answer(f"Could not send: {html.escape(str(e))}")
+        return
+    await message.answer(f"✅ Free link sent to <code>{uid}</code>.")
+
+
+@router.chat_member(F.chat.id == settings.channel_id)
+async def on_channel_member(event: ChatMemberUpdated, bot: Bot):
+    """Fires when someone joins the channel. Marks which of our links was used."""
+    if event.new_chat_member.status != "member" or not event.invite_link:
+        return
+    joiner = event.new_chat_member.user
+    row = await db.mark_link_used(event.invite_link.invite_link, joiner.id)
+    if row and row["user_id"] != joiner.id:
+        try:
+            await bot.send_message(
+                settings.owner_id,
+                f"⚠️ A link made for <code>{row['user_id']}</code> was used by "
+                f"{html.escape(joiner.full_name)} (<code>{joiner.id}</code>). The link may have been shared.",
+            )
+        except Exception:
+            pass
 
 
 @router.my_chat_member()
