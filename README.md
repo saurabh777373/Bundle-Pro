@@ -13,9 +13,7 @@
    - Instance type: a paid one (always on)
 3. Under **Environment**, add:
    - `BOT_TOKEN`  = token from @BotFather (paste it ONLY here)
-   - `OWNER_ID`   = 2125889619
-   - `CHANNEL_ID` = -1006077838089
-   - `DATABASE_URL` = the Internal Database URL from step 1
+ Database URL from step 1
    - `PYTHON_VERSION` = 3.12.7
    - `SUPPORT_USERNAME` = (optional) your username for the support button
 4. Deploy. In the logs you should see `Bot online as @yourbot`.
