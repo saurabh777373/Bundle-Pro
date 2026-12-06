@@ -18,6 +18,8 @@ USER_COMMANDS = [
 ]
 OWNER_COMMANDS = USER_COMMANDS + [
     BotCommand(command="admin", description="Owner panel"),
+    BotCommand(command="setprice", description="Set a plan price (Stars)"),
+    BotCommand(command="refund", description="Refund a payment"),
 ]
 
 

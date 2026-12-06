@@ -1,8 +1,10 @@
 import html
-from aiogram import Router, F
-from aiogram.filters import Command
+from datetime import timezone, timedelta
+
+from aiogram import Router, F, Bot
+from aiogram.filters import Command, CommandObject
 from aiogram.types import (
-    Message, CallbackQuery, ChatMemberUpdated,
+    Message, CallbackQuery, ChatMemberUpdated, PreCheckoutQuery, LabeledPrice,
     InlineKeyboardMarkup, InlineKeyboardButton,
 )
 from config import settings
@@ -12,6 +14,7 @@ router = Router()
 router.message.filter(F.chat.type == "private")
 
 OWNER = F.from_user.id == settings.owner_id
+IST = timezone(timedelta(hours=5, minutes=30))
 
 
 def plan_card(plan) -> str:
@@ -33,11 +36,25 @@ def pay_keyboard(plans) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
+def fmt_date(dt) -> str:
+    return dt.astimezone(IST).strftime("%d %b %Y, %I:%M %p IST")
+
+
+# ---------------- user commands ----------------
 @router.message(Command("start"))
 async def cmd_start(message: Message):
     await db.upsert_user(message.from_user)
-    plans = await db.active_plans()
     name = html.escape(message.from_user.first_name or "there")
+
+    paid = await db.current_plan_payment(message.from_user.id)
+    if paid:
+        await message.answer(
+            f"👋 Welcome back, {name}!\n\nYou already have <b>{html.escape(paid['plan_name'])}</b>. "
+            "Send /myplan to see your details."
+        )
+        return
+
+    plans = await db.active_plans()
     if not plans:
         await message.answer(f"Hi {name}! No plans are available right now. Please check back soon.")
         return
@@ -59,8 +76,17 @@ async def cmd_plans(message: Message):
 @router.message(Command("myplan"))
 async def cmd_myplan(message: Message):
     await db.upsert_user(message.from_user)
+    paid = await db.current_plan_payment(message.from_user.id)
+    if paid:
+        await message.answer(
+            "<b>Your plan</b>\n"
+            f"Plan: {html.escape(paid['plan_name'])}\n"
+            "Status: ✅ <b>Lifetime, Active</b>\n"
+            f"Purchased: {fmt_date(paid['created_at'])}\n"
+            f"Paid: {paid['amount_stars']} ⭐"
+        )
+        return
     plans = await db.active_plans()
-    # Stage 3 will show real purchase details here.
     await message.answer(
         "You don't have an active plan yet.\nTap below to get lifetime access.",
         reply_markup=pay_keyboard(plans) if plans else None,
@@ -88,22 +114,138 @@ async def cmd_help(message: Message):
     await message.answer(text, reply_markup=kb)
 
 
+# ---------------- payments ----------------
 @router.callback_query(F.data.startswith("pay:"))
-async def cb_pay(call: CallbackQuery):
-    # Stage 2 replaces this with the real Stars invoice.
-    await call.answer("Payments will be switched on in the next stage.", show_alert=True)
+async def cb_pay(call: CallbackQuery, bot: Bot):
+    await db.upsert_user(call.from_user)
+    plan = await db.get_plan(int(call.data.split(":")[1]))
+    if not plan or not plan["active"]:
+        await call.answer("This plan is no longer available.", show_alert=True)
+        return
+    if await db.current_plan_payment(call.from_user.id):
+        await call.answer("You already have this plan. Send /myplan to see it.", show_alert=True)
+        return
+
+    await bot.send_invoice(
+        chat_id=call.from_user.id,
+        title=plan["name"],
+        description=(plan["description"] or plan["name"])[:255],
+        payload=f"plan:{plan['id']}",
+        currency="XTR",                    # Telegram Stars
+        prices=[LabeledPrice(label=plan["name"], amount=plan["price_stars"])],
+        provider_token="",                 # always empty for Stars
+    )
+    await call.answer()
 
 
+@router.pre_checkout_query()
+async def pre_checkout(q: PreCheckoutQuery):
+    """Telegram asks us to approve the payment before charging. Must answer fast."""
+    try:
+        kind, plan_id = q.invoice_payload.split(":")
+        plan = await db.get_plan(int(plan_id))
+    except Exception:
+        await q.answer(ok=False, error_message="Invalid order. Please start again with /start.")
+        return
+
+    if kind != "plan" or not plan or not plan["active"]:
+        await q.answer(ok=False, error_message="This plan is no longer available.")
+    elif q.total_amount != plan["price_stars"]:
+        await q.answer(ok=False, error_message="The price changed. Please tap Pay again.")
+    elif await db.current_plan_payment(q.from_user.id):
+        await q.answer(ok=False, error_message="You already have this plan.")
+    else:
+        await q.answer(ok=True)
+
+
+@router.message(F.successful_payment)
+async def on_paid(message: Message, bot: Bot):
+    sp = message.successful_payment
+    user = message.from_user
+    await db.upsert_user(user)
+    plan_id = int(sp.invoice_payload.split(":")[1])
+
+    payment_id = await db.record_payment(
+        user.id, plan_id, "plan", sp.total_amount, sp.telegram_payment_charge_id
+    )
+    if payment_id is None:   # duplicate delivery, already saved
+        return
+
+    await message.answer(
+        "✅ <b>Payment successful!</b>\n\n"
+        f"Receipt #{payment_id} - {sp.total_amount} ⭐\n"
+        "Send /myplan any time to see your plan.\n\n"
+        "🔗 Your private access link is being set up and arrives in the next update."
+    )
+
+    try:
+        uname = f"@{user.username}" if user.username else "no username"
+        await bot.send_message(
+            settings.owner_id,
+            f"💰 New payment #{payment_id}\n{html.escape(user.full_name)} ({uname}, <code>{user.id}</code>)\n"
+            f"{sp.total_amount} ⭐",
+        )
+    except Exception:
+        pass
+
+
+# ---------------- owner ----------------
 @router.message(Command("admin"), OWNER)
 async def cmd_admin(message: Message):
     s = await db.basic_stats()
-    await message.answer(
-        "<b>Owner panel (Stage 1)</b>\n"
-        f"Total users: <b>{s['total']}</b>\n"
-        f"New today: <b>{s['today']}</b>\n"
-        f"Blocked the bot: <b>{s['blocked']}</b>\n\n"
-        f"Channel ID in use: <code>{settings.channel_id}</code>"
-    )
+    lines = [
+        "<b>Owner panel</b>",
+        f"Total users: <b>{s['total']}</b>  (new today: {s['today']})",
+        f"Paid users: <b>{s['paid_users']}</b>",
+        f"Revenue: <b>{s['revenue']} ⭐</b>",
+        f"Blocked the bot: {s['blocked']}",
+        f"Channel ID in use: <code>{settings.channel_id}</code>",
+        "",
+        "<b>Last 5 payments</b>",
+    ]
+    recent = await db.recent_payments(5)
+    if not recent:
+        lines.append("None yet.")
+    for p in recent:
+        who = f"@{p['username']}" if p["username"] else html.escape(p["first_name"] or str(p["telegram_id"]))
+        lines.append(f"#{p['id']} - {who} - {p['amount_stars']} ⭐ - {p['status']} - {fmt_date(p['created_at'])}")
+    lines += ["", "Testing tools:", "/setprice &lt;plan_id&gt; &lt;stars&gt;", "/refund &lt;payment_id&gt;"]
+    await message.answer("\n".join(lines))
+
+
+@router.message(Command("setprice"), OWNER)
+async def cmd_setprice(message: Message, command: CommandObject):
+    try:
+        plan_id, price = (int(x) for x in command.args.split())
+        assert price > 0
+    except Exception:
+        await message.answer("Usage: /setprice &lt;plan_id&gt; &lt;stars&gt;\nExample: /setprice 1 150")
+        return
+    ok = await db.set_plan_price(plan_id, price)
+    await message.answer(f"Plan {plan_id} price set to {price} ⭐." if ok else "Plan not found.")
+
+
+@router.message(Command("refund"), OWNER)
+async def cmd_refund(message: Message, command: CommandObject, bot: Bot):
+    try:
+        payment_id = int(command.args)
+    except Exception:
+        await message.answer("Usage: /refund &lt;payment_id&gt;  (ids are in /admin)")
+        return
+    p = await db.get_payment(payment_id)
+    if not p:
+        await message.answer("Payment not found.")
+        return
+    if p["status"] != "paid":
+        await message.answer("That payment is already refunded.")
+        return
+    try:
+        await bot.refund_star_payment(user_id=p["user_id"], telegram_payment_charge_id=p["charge_id"])
+    except Exception as e:
+        await message.answer(f"Telegram refused the refund: {html.escape(str(e))}")
+        return
+    await db.mark_refunded(payment_id)
+    await message.answer(f"✅ Payment #{payment_id} refunded ({p['amount_stars']} ⭐ returned to the user).")
 
 
 @router.my_chat_member()
