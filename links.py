@@ -1,16 +1,13 @@
+import logging
 from datetime import datetime, timedelta, timezone
 
 from aiogram import Bot
-from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
 
 import db
 from config import settings
+from util import fmt_dt, kb
 
-IST = timezone(timedelta(hours=5, minutes=30))
-
-
-def _fmt(dt) -> str:
-    return dt.astimezone(IST).strftime("%d %b %Y, %I:%M %p IST")
+log = logging.getLogger(__name__)
 
 
 async def is_member(bot: Bot, user_id: int) -> bool:
@@ -26,12 +23,28 @@ async def is_member(bot: Bot, user_id: int) -> bool:
     return False
 
 
+async def access_state(bot: Bot, user_id: int) -> str:
+    """
+    none   - no active plan
+    member - has a plan and is in the channel now
+    never  - has a plan, has not joined yet
+    left   - has a plan, joined before, but is not in the channel now (must buy again)
+    """
+    if not await db.owned_plans_list(user_id):
+        return "none"
+    if await is_member(bot, user_id):
+        await db.mark_joined(user_id)
+        return "member"
+    u = await db.get_user(user_id)
+    return "left" if (u and u["ever_joined"]) else "never"
+
+
 async def create_link(bot: Bot, user_id: int, kind: str):
     hours = int(await db.get_setting("link_expiry_hours", "24"))
     expires = datetime.now(timezone.utc) + timedelta(hours=hours)
     link = await bot.create_chat_invite_link(
         chat_id=settings.channel_id,
-        name=f"user {user_id}"[:32],
+        name=("user " + str(user_id))[:32],
         expire_date=expires,
         member_limit=1,                      # single use
     )
@@ -39,29 +52,44 @@ async def create_link(bot: Bot, user_id: int, kind: str):
     return link.invite_link, expires
 
 
-def link_text(expires) -> str:
-    return (
+def link_text(expires, extra: str = "") -> str:
+    text = (
         "🔗 <b>Your private access link</b>\n\n"
         "Tap the button below to join the channel.\n\n"
         "⚠️ <b>Important - please read</b>\n"
         "• This link works <b>only once</b>. The moment you join, it expires.\n"
-        f"• It also expires on <b>{_fmt(expires)}</b>.\n"
+        "• It also expires on <b>" + fmt_dt(expires) + " IST</b>.\n"
         "• Don't share it, and open it only on the Telegram account you want to join with.\n"
-        "• Replacement links are limited, so keep this one safe."
+        "• Replacement links are limited: the first replacement is free, further ones are paid."
     )
+    if extra:
+        text += "\n\n" + extra
+    return text
 
 
-def link_keyboard(url: str) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(inline_keyboard=[[
-        InlineKeyboardButton(text="✅ Join the channel", url=url)
-    ]])
-
-
-async def send_link(bot: Bot, user_id: int, kind: str, reuse: bool = False) -> None:
+async def send_link(bot: Bot, user_id: int, kind: str, reuse: bool = False, extra: str = "") -> None:
     """Creates (or re-sends a still-valid) link and messages it to the user."""
     row = await db.active_link(user_id) if reuse else None
     if row:
         url, expires = row["invite_link"], row["expires_at"]
     else:
         url, expires = await create_link(bot, user_id, kind)
-    await bot.send_message(user_id, link_text(expires), reply_markup=link_keyboard(url))
+    await bot.send_message(
+        user_id, link_text(expires, extra), reply_markup=kb([[("✅ Join the channel", url)]])
+    )
+
+
+async def remove_access(bot: Bot, user_id: int) -> bool:
+    """Revoke the user's open links and remove them from the channel (without a permanent ban)."""
+    for row in await db.active_links_for(user_id):
+        try:
+            await bot.revoke_chat_invite_link(settings.channel_id, row["invite_link"])
+        except Exception:
+            pass
+    try:
+        await bot.ban_chat_member(settings.channel_id, user_id)
+        await bot.unban_chat_member(settings.channel_id, user_id, only_if_banned=True)
+        return True
+    except Exception as e:
+        log.warning("Could not remove %s from channel: %s", user_id, e)
+        return False

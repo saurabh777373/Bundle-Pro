@@ -1,172 +1,288 @@
-import html
 import logging
-from datetime import timezone, timedelta
 
 from aiogram import Router, F, Bot
-from aiogram.filters import Command, CommandObject
+from aiogram.filters import Command
 from aiogram.types import (
-    Message, CallbackQuery, ChatMemberUpdated, PreCheckoutQuery, LabeledPrice,
-    InlineKeyboardMarkup, InlineKeyboardButton,
+    Message, CallbackQuery, ChatMemberUpdated, PreCheckoutQuery,
 )
-from config import settings
+
 import db
 import links
+import shop
+from config import settings
+from util import esc, fmt_dt, kb
 
 log = logging.getLogger(__name__)
-router = Router()
+router = Router(name="user")
 router.message.filter(F.chat.type == "private")
 
-OWNER = F.from_user.id == settings.owner_id
-IST = timezone(timedelta(hours=5, minutes=30))
+
+async def link_price() -> int:
+    return int(await db.get_setting("link_price_stars", "30"))
 
 
-def plan_card(plan) -> str:
-    return (
-        f"<b>{html.escape(plan['name'])}</b>\n"
-        f"{html.escape(plan['description'])}\n"
-        f"Price: <b>{plan['price_stars']} ⭐ Stars</b>"
-    )
+async def free_allowance() -> int:
+    return int(await db.get_setting("free_links_per_user", "1"))
 
 
-def pay_keyboard(plans) -> InlineKeyboardMarkup:
-    rows = [
-        [InlineKeyboardButton(
-            text=f"💳 Pay {p['price_stars']} ⭐ - {p['name']}",
-            callback_data=f"pay:{p['id']}",
-        )]
-        for p in plans
-    ]
-    return InlineKeyboardMarkup(inline_keyboard=rows)
+def support_kb():
+    if settings.support_username:
+        return kb([[("💬 Contact support", "https://t.me/" + settings.support_username)]])
+    return None
 
 
-def fmt_date(dt) -> str:
-    return dt.astimezone(IST).strftime("%d %b %Y, %I:%M %p IST")
-
-
-# ---------------- user commands ----------------
+# ================= basic commands =================
 @router.message(Command("start"))
 async def cmd_start(message: Message):
     await db.upsert_user(message.from_user)
-    name = html.escape(message.from_user.first_name or "there")
+    name = esc(message.from_user.first_name or "there")
+    owned = {r["plan_id"] for r in await db.owned_plans_list(message.from_user.id)}
+    views = await shop.plan_views()
+    available = [v for v in views if v["plan"]["id"] not in owned]
 
-    paid = await db.current_plan_payment(message.from_user.id)
-    if paid:
-        await message.answer(
-            f"👋 Welcome back, {name}!\n\nYou already have <b>{html.escape(paid['plan_name'])}</b>. "
-            "Send /myplan to see your details."
-        )
+    if owned and not available:
+        await message.answer("👋 Welcome back, " + name + "!\n\nYou already have your plan. Send /myplan for details.")
         return
-
-    plans = await db.active_plans()
-    if not plans:
-        await message.answer(f"Hi {name}! No plans are available right now. Please check back soon.")
+    if not views:
+        await message.answer("Hi " + name + "! No plans are available right now. Please check back soon.")
         return
-    text = f"👋 Welcome, {name}!\n\nHere is what you get:\n\n" + "\n\n".join(plan_card(p) for p in plans)
+    cards = [await shop.plan_card(v) for v in available]
+    text = "👋 Welcome, " + name + "!\n\nHere is what you get:\n\n" + "\n\n".join(cards)
     text += "\n\nTap <b>Pay</b> below to get started. Need help? Send /help."
-    await message.answer(text, reply_markup=pay_keyboard(plans))
+    await message.answer(text, reply_markup=shop.pay_keyboard(available))
 
 
 @router.message(Command("plans"))
 async def cmd_plans(message: Message):
     await db.upsert_user(message.from_user)
-    plans = await db.active_plans()
-    if not plans:
+    owned = {r["plan_id"] for r in await db.owned_plans_list(message.from_user.id)}
+    views = await shop.plan_views()
+    if not views:
         await message.answer("No plans are available right now.")
         return
-    await message.answer("\n\n".join(plan_card(p) for p in plans), reply_markup=pay_keyboard(plans))
+    cards = []
+    for v in views:
+        card = await shop.plan_card(v)
+        if v["plan"]["id"] in owned:
+            card += "\n✅ <i>You own this plan</i>"
+        cards.append(card)
+    await message.answer("\n\n".join(cards), reply_markup=shop.pay_keyboard(views, skip_ids=owned))
 
 
 @router.message(Command("myplan"))
 async def cmd_myplan(message: Message, bot: Bot):
+    uid = message.from_user.id
     await db.upsert_user(message.from_user)
-    paid = await db.current_plan_payment(message.from_user.id)
-    if paid:
-        joined = await links.is_member(bot, message.from_user.id)
-        kb = None
-        if not joined:
-            kb = InlineKeyboardMarkup(inline_keyboard=[[
-                InlineKeyboardButton(text="🔗 Get my access link", callback_data="getlink")
-            ]])
+    owned = await db.owned_plans_list(uid)
+    if not owned:
+        views = await shop.plan_views()
         await message.answer(
-            "<b>Your plan</b>\n"
-            f"Plan: {html.escape(paid['plan_name'])}\n"
-            "Status: ✅ <b>Lifetime, Active</b>\n"
-            f"Purchased: {fmt_date(paid['created_at'])}\n"
-            f"Paid: {paid['amount_stars']} ⭐\n"
-            f"Channel: {'✅ Joined' if joined else '⏳ Not joined yet'}",
-            reply_markup=kb,
+            "You don't have an active plan yet.\nTap below to get lifetime access.",
+            reply_markup=shop.pay_keyboard(views) if views else None,
         )
         return
-    plans = await db.active_plans()
-    await message.answer(
-        "You don't have an active plan yet.\nTap below to get lifetime access.",
-        reply_markup=pay_keyboard(plans) if plans else None,
-    )
+
+    state = await links.access_state(bot, uid)
+    lines = ["<b>Your plan</b>"]
+    for o in owned:
+        lines.append(
+            "• " + esc(o["plan_name"]) + " - ✅ <b>Lifetime, Active</b>\n"
+            "  Purchased: " + fmt_dt(o["created_at"]) + " IST (" + str(o["amount_stars"]) + " ⭐)"
+        )
+
+    buttons = []
+    if state == "member":
+        lines.append("\nChannel: ✅ Joined")
+        buttons.append([("🔗 Get a new link", "getlink")])
+    elif state == "never":
+        lines.append("\nChannel: ⏳ Not joined yet")
+        buttons.append([("🔗 Get my access link", "getlink")])
+    else:  # left
+        plan, price, _ = await shop.price_for(owned[0]["plan_id"])
+        lines.append("\nChannel: ❌ You have left the channel.")
+        lines.append("To get back in, buy the plan again (" + str(price) + " ⭐ " + await shop.approx_inr(price) + ").")
+        buttons.append([("💳 Buy again - " + str(price) + " ⭐", "rebuy:" + str(owned[0]["plan_id"]))])
+
+    if state in ("member", "never"):
+        used = await db.replacements_since_purchase(uid)
+        left = max(0, await free_allowance() - used)
+        lp = await link_price()
+        if left > 0:
+            lines.append("Free replacement links left: <b>" + str(left) + "</b>")
+        else:
+            lines.append("Your next new link costs <b>" + str(lp) + " ⭐</b> " + await shop.approx_inr(lp))
+    await message.answer("\n".join(lines), reply_markup=kb(buttons))
 
 
 @router.message(Command("help"))
 async def cmd_help(message: Message):
     await db.upsert_user(message.from_user)
+    hours = await db.get_setting("link_expiry_hours", "24")
+    lp = await link_price()
     text = (
         "<b>How to pay with Telegram Stars</b>\n"
         "1. Tap <b>Pay</b>. Telegram shows the payment screen.\n"
         "2. If you don't have enough Stars, tap <b>Buy Stars</b> and choose an amount.\n"
         "3. Complete the purchase with a payment method shown on your screen.\n"
         "4. Tap <b>Pay</b> again to spend your Stars.\n"
-        "5. Your private access link arrives here in the chat.\n\n"
-        "⚠️ <b>Your access link works only once</b> and expires after a limited time. "
-        "Don't share it."
+        "5. Your private access link arrives here in the chat.\n"
+        "💡 Buying Stars works best in the Telegram app on your phone.\n\n"
+        "<b>Paying with UPI</b>\n"
+        "Telegram decides which payment methods appear. If <b>UPI</b> is shown in the list, select it, "
+        "finish the payment in your UPI app, return to Telegram, and tap <b>Pay</b> again once your Stars "
+        "are added. If you don't see UPI, choose another option shown on your screen.\n\n"
+        "<b>About your access link</b>\n"
+        "• It works <b>only once</b>: when you join, it expires.\n"
+        "• It also expires after <b>" + hours + " hours</b>.\n"
+        "• Lost it or it expired? Send /myplan and tap the link button. Your first replacement is free; "
+        "after that a new link costs <b>" + str(lp) + " ⭐</b> " + await shop.approx_inr(lp) + ".\n"
+        "• If you have left the channel, you need to buy the plan again.\n\n"
+        "Need a person? Use the button below."
     )
-    kb = None
-    if settings.support_username:
-        kb = InlineKeyboardMarkup(inline_keyboard=[[
-            InlineKeyboardButton(text="💬 Contact support", url=f"https://t.me/{settings.support_username}")
-        ]])
-    await message.answer(text, reply_markup=kb)
+    await message.answer(text, reply_markup=support_kb())
 
 
-# ---------------- payments ----------------
+# ================= buying =================
+def parse_payload(payload: str):
+    parts = payload.split(":")
+    parts += ["0"] * (3 - len(parts))
+    return parts[0], int(parts[1]), int(parts[2])
+
+
 @router.callback_query(F.data.startswith("pay:"))
 async def cb_pay(call: CallbackQuery, bot: Bot):
+    uid = call.from_user.id
     await db.upsert_user(call.from_user)
-    plan = await db.get_plan(int(call.data.split(":")[1]))
+    plan_id = int(call.data.split(":")[1])
+    plan, price, offer = await shop.price_for(plan_id)
     if not plan or not plan["active"]:
         await call.answer("This plan is no longer available.", show_alert=True)
         return
-    if await db.current_plan_payment(call.from_user.id):
+    if await db.current_plan_payment(uid, plan_id):
         await call.answer("You already have this plan. Send /myplan to see it.", show_alert=True)
         return
+    await shop.send_invoice(bot, uid, plan["name"], plan["description"],
+                            "plan:" + str(plan_id) + ":" + str(offer["id"] if offer else 0), price)
+    await call.answer()
 
-    await bot.send_invoice(
-        chat_id=call.from_user.id,
-        title=plan["name"],
-        description=(plan["description"] or plan["name"])[:255],
-        payload=f"plan:{plan['id']}",
-        currency="XTR",                    # Telegram Stars
-        prices=[LabeledPrice(label=plan["name"], amount=plan["price_stars"])],
-        provider_token="",                 # always empty for Stars
-    )
+
+@router.callback_query(F.data.startswith("rebuy:"))
+async def cb_rebuy(call: CallbackQuery, bot: Bot):
+    uid = call.from_user.id
+    plan_id = int(call.data.split(":")[1])
+    if not await db.current_plan_payment(uid, plan_id):
+        await call.answer("Plan not found on your account.", show_alert=True)
+        return
+    state = await links.access_state(bot, uid)
+    if state != "left":
+        await call.answer("You can only buy again after leaving the channel. Send /myplan.", show_alert=True)
+        return
+    plan, price, offer = await shop.price_for(plan_id)
+    await shop.send_invoice(bot, uid, plan["name"], plan["description"],
+                            "rebuy:" + str(plan_id) + ":" + str(offer["id"] if offer else 0), price)
+    await call.answer()
+
+
+@router.callback_query(F.data == "getlink")
+async def cb_getlink(call: CallbackQuery, bot: Bot):
+    uid = call.from_user.id
+    state = await links.access_state(bot, uid)
+    if state == "none":
+        await call.answer("You need to buy a plan first.", show_alert=True)
+        return
+    if state == "left":
+        await call.answer()
+        owned = await db.owned_plans_list(uid)
+        plan, price, _ = await shop.price_for(owned[0]["plan_id"])
+        await call.message.answer(
+            "You have left the channel, so we can't re-issue a link.\n"
+            "To rejoin, buy the plan again: <b>" + str(price) + " ⭐</b> " + await shop.approx_inr(price),
+            reply_markup=kb([[("💳 Buy again - " + str(price) + " ⭐", "rebuy:" + str(owned[0]["plan_id"]))]]),
+        )
+        return
+
+    await call.answer()
+    try:
+        if await db.active_link(uid):                      # a valid link already exists: just re-send it
+            await links.send_link(bot, uid, "replacement", reuse=True)
+            return
+        used = await db.replacements_since_purchase(uid)
+        if used < await free_allowance():
+            lp = await link_price()
+            note = ("ℹ️ This was your free replacement link. Any further new link costs <b>" + str(lp) +
+                    " ⭐</b> " + await shop.approx_inr(lp) + ".")
+            await links.send_link(bot, uid, "replacement", extra=note)
+        else:
+            lp = await link_price()
+            await call.message.answer(
+                "You've used your free replacement link.\n"
+                "A new single-use link costs <b>" + str(lp) + " ⭐</b> " + await shop.approx_inr(lp) + ".",
+                reply_markup=kb([[("💳 Pay " + str(lp) + " ⭐ for a new link", "buylink")]]),
+            )
+    except Exception as e:
+        log.exception("Link creation failed for %s", uid)
+        await call.message.answer("Sorry, we couldn't create your link right now. Please contact support via /help.")
+        await notify_owner(bot, "⚠️ Link creation failed for <code>" + str(uid) + "</code>: " + esc(e))
+
+
+@router.callback_query(F.data == "buylink")
+async def cb_buylink(call: CallbackQuery, bot: Bot):
+    uid = call.from_user.id
+    state = await links.access_state(bot, uid)
+    if state == "none":
+        await call.answer("You need to buy a plan first.", show_alert=True)
+        return
+    if state == "left":
+        await call.answer("You have left the channel, please buy the plan again via /myplan.", show_alert=True)
+        return
+    owned = await db.owned_plans_list(uid)
+    await shop.send_invoice(bot, uid, "New access link", "One new single-use channel link.",
+                            "link:" + str(owned[0]["plan_id"]) + ":0", await link_price())
     await call.answer()
 
 
 @router.pre_checkout_query()
-async def pre_checkout(q: PreCheckoutQuery):
+async def pre_checkout(q: PreCheckoutQuery, bot: Bot):
     """Telegram asks us to approve the payment before charging. Must answer fast."""
+    uid = q.from_user.id
     try:
-        kind, plan_id = q.invoice_payload.split(":")
-        plan = await db.get_plan(int(plan_id))
+        kind, plan_id, offer_id = parse_payload(q.invoice_payload)
+        plan, price, offer = await shop.price_for(plan_id)
     except Exception:
         await q.answer(ok=False, error_message="Invalid order. Please start again with /start.")
         return
-
-    if kind != "plan" or not plan or not plan["active"]:
+    if not plan:
         await q.answer(ok=False, error_message="This plan is no longer available.")
-    elif q.total_amount != plan["price_stars"]:
-        await q.answer(ok=False, error_message="The price changed. Please tap Pay again.")
-    elif await db.current_plan_payment(q.from_user.id):
-        await q.answer(ok=False, error_message="You already have this plan.")
+        return
+
+    if kind in ("plan", "rebuy"):
+        if not plan["active"] and kind == "plan":
+            await q.answer(ok=False, error_message="This plan is no longer available.")
+        elif (offer["id"] if offer else 0) != offer_id or q.total_amount != price:
+            await q.answer(ok=False, error_message="The price changed. Please tap Pay again.")
+        elif kind == "plan" and await db.current_plan_payment(uid, plan_id):
+            await q.answer(ok=False, error_message="You already have this plan.")
+        elif kind == "rebuy" and await links.access_state(bot, uid) != "left":
+            await q.answer(ok=False, error_message="You can only buy again after leaving the channel.")
+        else:
+            await q.answer(ok=True)
+    elif kind == "link":
+        state = await links.access_state(bot, uid)
+        if state not in ("member", "never"):
+            await q.answer(ok=False, error_message="A new link isn't available for your account right now.")
+        elif q.total_amount != await link_price():
+            await q.answer(ok=False, error_message="The price changed. Please tap Pay again.")
+        else:
+            await q.answer(ok=True)
     else:
-        await q.answer(ok=True)
+        await q.answer(ok=False, error_message="Invalid order.")
+
+
+async def notify_owner(bot: Bot, text: str) -> None:
+    try:
+        await bot.send_message(settings.owner_id, text)
+    except Exception:
+        pass
 
 
 @router.message(F.successful_payment)
@@ -174,174 +290,71 @@ async def on_paid(message: Message, bot: Bot):
     sp = message.successful_payment
     user = message.from_user
     await db.upsert_user(user)
-    plan_id = int(sp.invoice_payload.split(":")[1])
+    kind, plan_id, offer_id = parse_payload(sp.invoice_payload)
 
     payment_id = await db.record_payment(
-        user.id, plan_id, "plan", sp.total_amount, sp.telegram_payment_charge_id
+        user.id, plan_id, kind, sp.total_amount, sp.telegram_payment_charge_id
     )
     if payment_id is None:   # duplicate delivery, already saved
         return
+    if offer_id:
+        await db.use_offer(offer_id)
+    if kind in ("plan", "rebuy"):
+        await db.reset_channel_state(user.id)
 
+    title = {"plan": "Payment successful!", "rebuy": "Welcome back! Payment successful!",
+             "link": "Payment successful!"}.get(kind, "Payment successful!")
     await message.answer(
-        "✅ <b>Payment successful!</b>\n\n"
-        f"Receipt #{payment_id} - {sp.total_amount} ⭐\n"
+        "✅ <b>" + title + "</b>\n\nReceipt #" + str(payment_id) + " - " + str(sp.total_amount) + " ⭐\n"
         "Send /myplan any time to see your plan."
     )
 
     try:
-        await links.send_link(bot, user.id, "initial")
+        await links.send_link(bot, user.id, "paid" if kind == "link" else "initial")
     except Exception as e:
         log.exception("Could not create invite link for %s", user.id)
         await message.answer(
             "We received your payment, but could not create your link automatically. "
             "Our team has been alerted. Please send /help and contact support."
         )
-        try:
-            await bot.send_message(
-                settings.owner_id,
-                f"⚠️ Link creation FAILED for user <code>{user.id}</code> after payment #{payment_id}.\n"
-                f"Error: {html.escape(str(e))}\n"
-                "Check the bot is a channel admin with 'Invite users' permission, "
-                f"then run /sendlink {user.id}",
-            )
-        except Exception:
-            pass
-        return
-
-    try:
-        uname = f"@{user.username}" if user.username else "no username"
-        await bot.send_message(
-            settings.owner_id,
-            f"💰 New payment #{payment_id}\n{html.escape(user.full_name)} ({uname}, <code>{user.id}</code>)\n"
-            f"{sp.total_amount} ⭐",
+        await notify_owner(
+            bot,
+            "⚠️ Link creation FAILED for user <code>" + str(user.id) + "</code> after payment #" + str(payment_id) +
+            ".\nError: " + esc(e) + "\nCheck the bot is a channel admin with 'Invite users', "
+            "then run /sendlink " + str(user.id),
         )
-    except Exception:
-        pass
-
-
-@router.callback_query(F.data == "getlink")
-async def cb_getlink(call: CallbackQuery, bot: Bot):
-    uid = call.from_user.id
-    if not await db.current_plan_payment(uid):
-        await call.answer("You need to buy the plan first.", show_alert=True)
         return
-    if await links.is_member(bot, uid):
-        await call.answer("You're already a member of the channel.", show_alert=True)
-        return
-    await call.answer()
-    try:
-        # Stage 4 adds the free / paid replacement rules. For now: re-send a valid link, or make a new one.
-        await links.send_link(bot, uid, "replacement", reuse=True)
-    except Exception as e:
-        log.exception("Link creation failed for %s", uid)
-        await call.message.answer("Sorry, we couldn't create your link right now. Please contact support via /help.")
-        try:
-            await bot.send_message(settings.owner_id, f"⚠️ Link creation failed for <code>{uid}</code>: {html.escape(str(e))}")
-        except Exception:
-            pass
+
+    uname = "@" + user.username if user.username else "no username"
+    labels = {"plan": "Plan sale", "rebuy": "Re-purchase", "link": "New link"}
+    await notify_owner(
+        bot,
+        "💰 " + labels.get(kind, kind) + " #" + str(payment_id) + "\n" + esc(user.full_name) +
+        " (" + uname + ", <code>" + str(user.id) + "</code>)\n" + str(sp.total_amount) + " ⭐",
+    )
 
 
-# ---------------- owner ----------------
-@router.message(Command("admin"), OWNER)
-async def cmd_admin(message: Message, bot: Bot):
-    s = await db.basic_stats()
-    try:
-        me = await bot.get_me()
-        cm = await bot.get_chat_member(settings.channel_id, me.id)
-        ok = cm.status == "administrator" and getattr(cm, "can_invite_users", False)
-        chan = "✅ admin, can invite" if ok else f"❌ status: {cm.status} (needs admin with 'Invite users')"
-    except Exception as e:
-        chan = f"❌ cannot access channel ({html.escape(str(e))})"
-    lines = [
-        "<b>Owner panel</b>",
-        f"Total users: <b>{s['total']}</b>  (new today: {s['today']})",
-        f"Paid users: <b>{s['paid_users']}</b>",
-        f"Revenue: <b>{s['revenue']} ⭐</b>",
-        f"Blocked the bot: {s['blocked']}",
-        f"Channel ID in use: <code>{settings.channel_id}</code>",
-        f"Bot channel access: {chan}",
-        "",
-        "<b>Last 5 payments</b>",
-    ]
-    recent = await db.recent_payments(5)
-    if not recent:
-        lines.append("None yet.")
-    for p in recent:
-        who = f"@{p['username']}" if p["username"] else html.escape(p["first_name"] or str(p["telegram_id"]))
-        lines.append(f"#{p['id']} - {who} - {p['amount_stars']} ⭐ - {p['status']} - {fmt_date(p['created_at'])}")
-    lines += ["", "Testing tools:", "/setprice &lt;plan_id&gt; &lt;stars&gt;", "/refund &lt;payment_id&gt;", "/sendlink &lt;user_id&gt;"]
-    await message.answer("\n".join(lines))
-
-
-@router.message(Command("setprice"), OWNER)
-async def cmd_setprice(message: Message, command: CommandObject):
-    try:
-        plan_id, price = (int(x) for x in command.args.split())
-        assert price > 0
-    except Exception:
-        await message.answer("Usage: /setprice &lt;plan_id&gt; &lt;stars&gt;\nExample: /setprice 1 150")
-        return
-    ok = await db.set_plan_price(plan_id, price)
-    await message.answer(f"Plan {plan_id} price set to {price} ⭐." if ok else "Plan not found.")
-
-
-@router.message(Command("refund"), OWNER)
-async def cmd_refund(message: Message, command: CommandObject, bot: Bot):
-    try:
-        payment_id = int(command.args)
-    except Exception:
-        await message.answer("Usage: /refund &lt;payment_id&gt;  (ids are in /admin)")
-        return
-    p = await db.get_payment(payment_id)
-    if not p:
-        await message.answer("Payment not found.")
-        return
-    if p["status"] != "paid":
-        await message.answer("That payment is already refunded.")
-        return
-    try:
-        await bot.refund_star_payment(user_id=p["user_id"], telegram_payment_charge_id=p["charge_id"])
-    except Exception as e:
-        await message.answer(f"Telegram refused the refund: {html.escape(str(e))}")
-        return
-    await db.mark_refunded(payment_id)
-    await message.answer(f"✅ Payment #{payment_id} refunded ({p['amount_stars']} ⭐ returned to the user).")
-
-
-@router.message(Command("sendlink"), OWNER)
-async def cmd_sendlink(message: Message, command: CommandObject, bot: Bot):
-    try:
-        uid = int(command.args)
-    except Exception:
-        await message.answer("Usage: /sendlink &lt;user_id&gt;  (sends a free link)")
-        return
-    if not await db.user_exists(uid):
-        await message.answer("That user has never started the bot.")
-        return
-    try:
-        await links.send_link(bot, uid, "manual")
-    except Exception as e:
-        await message.answer(f"Could not send: {html.escape(str(e))}")
-        return
-    await message.answer(f"✅ Free link sent to <code>{uid}</code>.")
-
-
+# ================= channel tracking =================
 @router.chat_member(F.chat.id == settings.channel_id)
 async def on_channel_member(event: ChatMemberUpdated, bot: Bot):
-    """Fires when someone joins the channel. Marks which of our links was used."""
-    if event.new_chat_member.status != "member" or not event.invite_link:
+    """Fires when someone joins or leaves the channel."""
+    user = event.new_chat_member.user
+    status = event.new_chat_member.status
+    if status in ("left", "kicked"):
+        await db.mark_left(user.id)
         return
-    joiner = event.new_chat_member.user
-    row = await db.mark_link_used(event.invite_link.invite_link, joiner.id)
-    if row and row["user_id"] != joiner.id:
-        try:
-            await bot.send_message(
-                settings.owner_id,
-                f"⚠️ A link made for <code>{row['user_id']}</code> was used by "
-                f"{html.escape(joiner.full_name)} (<code>{joiner.id}</code>). The link may have been shared.",
-            )
-        except Exception:
-            pass
+    if status != "member":
+        return
+    await db.mark_joined(user.id)
+    if not event.invite_link:
+        return
+    row = await db.mark_link_used(event.invite_link.invite_link, user.id)
+    if row and row["user_id"] != user.id:
+        await notify_owner(
+            bot,
+            "⚠️ A link made for <code>" + str(row["user_id"]) + "</code> was used by " + esc(user.full_name) +
+            " (<code>" + str(user.id) + "</code>). The link may have been shared.",
+        )
 
 
 @router.my_chat_member()

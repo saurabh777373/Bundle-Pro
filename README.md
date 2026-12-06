@@ -1,25 +1,34 @@
-# Telegram Stars Bot - Stage 1
+# Telegram Stars Bot - complete (Stages 1-10)
 
-## Put it on GitHub
-1. Open your private GitHub repository -> **Add file -> Upload files**.
-2. Upload everything in this folder (main.py, config.py, db.py, handlers.py, requirements.txt, .gitignore, README.md).
-3. Commit.
+## Update your repo (same as before)
+1. Copy ALL files from this folder into your repo folder (replace the old ones; new files: util.py, shop.py,
+   admin.py, admin_manage.py, broadcast.py, scheduler.py).
+2. In Command Prompt inside the repo folder:
+       git add .
+       git commit -m "Complete bot: stages 4-10"
+       git push
+3. Render redeploys. Environment variables stay the same (BOT_TOKEN, OWNER_ID, CHANNEL_ID, DATABASE_URL,
+   PYTHON_VERSION, optional SUPPORT_USERNAME). The database updates itself; old data is kept.
 
-## Deploy on Render
-1. **New -> PostgreSQL.** Pick a paid plan, create it, and copy the **Internal Database URL**.
-2. **New -> Background Worker.** Connect your GitHub repository.
-   - Build command: `pip install -r requirements.txt`
-   - Start command: `python main.py`
-   - Instance type: a paid one (always on)
-3. Under **Environment**, add:
-   - `BOT_TOKEN`  = token from @BotFather (paste it ONLY here)
- Database URL from step 1
-   - `PYTHON_VERSION` = 3.12.7
-   - `SUPPORT_USERNAME` = (optional) your username for the support button
-4. Deploy. In the logs you should see `Bot online as @yourbot`.
+## First things to do after it is live
+- Send /start to the bot once from your owner account, then /admin (the "/" menu gains your owner commands).
+- /admin must show: "Channel ...: ✅ admin, can invite". If not, fix the bot's admin rights in the channel.
+- Set real prices (Stars): plan  -> /setprice 1 183     (about Rs 299 at Rs 1.64 per Star)
+                           link  -> Settings -> New-link price: 30   (about Rs 49)
+  Check what Stars really cost on your phone and adjust. Settings also holds the Rs-per-Star rate (estimates only).
+- Test free links: your earlier test links count against the free allowance. Raise "Free replacement links"
+  in Settings temporarily, or use /sendlink <user_id>.
 
-## Test
-- Send /start to the bot: welcome message with the plan and a Pay button.
-- Try /plans, /myplan, /help.
-- As owner, send /admin: user counts appear.
-- Tapping Pay shows "next stage" for now (payments come in Stage 2).
+## What is inside
+User:   /start /plans /myplan /help, Stars payment, single-use time-limited link, replacement-link rules,
+        re-buy after leaving, offers shown with crossed-out price.
+Owner:  /admin panel (Statistics, Payments + refunds + CSV, Find user, Broadcast, Offers, Plans, Reminders,
+        Settings). Error alerts are sent to you in Telegram.
+Background: reminder scheduler (unpaid users, paid-but-not-joined, link-expiring), runs every minute.
+
+## Rules implemented
+- Plan: lifetime access, one-time Stars payment. First link comes with the purchase.
+- Replacement links: 1 free per purchase, then paid (default 30 Stars, about Rs 49).
+- Left the channel: must buy the plan again (re-purchase resets the free replacement).
+- Refunding a plan payment also removes the user from the channel.
+- Offers apply to plan purchases only (not to the link price).
