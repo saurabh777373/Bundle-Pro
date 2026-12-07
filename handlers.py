@@ -40,14 +40,23 @@ async def cmd_start(message: Message):
     views = await shop.plan_views()
     available = [v for v in views if v["plan"]["id"] not in owned]
 
-    if owned and not available:
-        await message.answer("👋 Welcome back, " + name + "!\n\nYou already have your plan. Send /myplan for details.")
-        return
-    if not views:
-        await message.answer("Hi " + name + "! No plans are available right now. Please check back soon.")
-        return
-    cards = [await shop.plan_card(v) for v in available]
-    text = "👋 Welcome, " + name + "!\n\nHere is what you get:\n\n" + "\n\n".join(cards)
+       cards = [await shop.plan_card(v) for v in available]
+    text = (
+        "👋 Welcome, " + name + "!\n"
+        "👑 <b>Premium Album Collection</b>\n\n"
+        "✨ Premium content in one place.\n\n"
+        "• 🎬 50,000+ Videos\n"
+        "• 📂 323+ Categories\n"
+        "• 🔥 Viral Videos\n"
+        "• 🇮🇳 Desi Content\n"
+        "• 🎧 Best Audio Quality\n"
+        "• 📺 HD Quality Videos\n"
+        "• ⚡ Instant Access\n"
+        "• ✅ One-Time Payment\n"
+        "• ✅ No Monthly Subscription\n"
+        "• ♾️ Lifetime Membership\n\n"
+        + "\n\n".join(cards)
+    )
     text += "\n\nTap <b>Pay</b> below to get started. Need help? Send /help."
     await message.answer(text, reply_markup=shop.pay_keyboard(available))
 
