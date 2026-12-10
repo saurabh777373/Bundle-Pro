@@ -55,7 +55,7 @@ def pay_keyboard(views, skip_ids=()):
     # Contact button below the Pay buttons
     support = str(getattr(config, "SUPPORT_USERNAME", "") or "").lstrip("@")
     if support:
-            rows.append([InlineKeyboardButton(text="📞 Contact", url="https://t.me/Vizkar47")])
+        rows.append([InlineKeyboardButton(text="📞 Contact", url="https://t.me/Vizkar47")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
