@@ -6,8 +6,7 @@ from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 from aiogram.types import BotCommand, BotCommandScopeChat, ErrorEvent
-from handlers import cmd_contact
-app.add_handler(CommandHandler("contact", cmd_contact))
+
 
 import admin
 import admin_manage
