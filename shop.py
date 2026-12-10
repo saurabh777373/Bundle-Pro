@@ -1,5 +1,6 @@
 import db
-from aiogram.types import LabeledPrice
+import config
+from aiogram.types import LabeledPrice, InlineKeyboardButton, InlineKeyboardMarkup
 from util import esc, fmt_dt, kb
 
 
@@ -43,10 +44,19 @@ async def plan_card(v) -> str:
 
 def pay_keyboard(views, skip_ids=()):
     rows = [
-        [("💳 Pay " + str(v["price"]) + " ⭐ - " + v["plan"]["name"], "pay:" + str(v["plan"]["id"]))]
+        [InlineKeyboardButton(
+            text="💳 Pay " + str(v["price"]) + " ⭐ - " + v["plan"]["name"],
+            callback_data="pay:" + str(v["plan"]["id"]),
+        )]
         for v in views if v["plan"]["id"] not in skip_ids
     ]
-    return kb(rows) if rows else None
+    if not rows:
+        return None
+    # Contact button below the Pay buttons
+    support = str(getattr(config, "SUPPORT_USERNAME", "") or "").lstrip("@")
+    if support:
+        rows.append([InlineKeyboardButton(text="📞 Contact", url="https://t.me/" + support)])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 async def send_invoice(bot, user_id: int, title: str, description: str, payload: str, price: int):
