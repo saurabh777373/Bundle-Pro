@@ -27,9 +27,8 @@ async def free_allowance() -> int:
 
 def support_kb():
     if settings.support_username:
-        return kb([[("💬 Contact support", "https://t.me/" + settings.support_username)]])
+        return kb([[("📞 Contact", "https://t.me/" + settings.support_username.lstrip("@"))]])
     return None
-
 
 # ================= basic commands =================
 @router.message(Command("start"))
@@ -39,7 +38,7 @@ async def cmd_start(message: Message):
     owned = {r["plan_id"] for r in await db.owned_plans_list(message.from_user.id)}
     views = await shop.plan_views()
     available = [v for v in views if v["plan"]["id"] not in owned]
-    
+
     if owned and not available:
         await message.answer("👋 Welcome back, " + name + "!\n\nYou already have your plan. Send /myplan for details.")
         return
@@ -47,7 +46,6 @@ async def cmd_start(message: Message):
         await message.answer("Hi " + name + "! No plans are available right now. Please check back soon.")
         return
 
-    cards = [await shop.plan_card(v) for v in available]
     text = (
         "👋 Welcome, " + name + "!\n"
         "👑 <b>Premium Album Collection</b>\n\n"
@@ -61,12 +59,9 @@ async def cmd_start(message: Message):
         "• ⚡ Instant Access\n"
         "• ✅ One-Time Payment\n"
         "• ✅ No Monthly Subscription\n"
-        "• ♾️ Lifetime Membership\n\n"
-        + "\n\n".join(cards)
+        "• ♾️ Lifetime Membership"
     )
-    text += "\n\nTap <b>Pay</b> below to get started. Need help? Send /help."
     await message.answer(text, reply_markup=shop.pay_keyboard(available))
-
 
 @router.message(Command("plans"))
 async def cmd_plans(message: Message):
