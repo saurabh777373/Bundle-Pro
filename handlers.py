@@ -39,8 +39,15 @@ async def cmd_start(message: Message):
     owned = {r["plan_id"] for r in await db.owned_plans_list(message.from_user.id)}
     views = await shop.plan_views()
     available = [v for v in views if v["plan"]["id"] not in owned]
+    
+    if owned and not available:
+        await message.answer("👋 Welcome back, " + name + "!\n\nYou already have your plan. Send /myplan for details.")
+        return
+    if not views:
+        await message.answer("Hi " + name + "! No plans are available right now. Please check back soon.")
+        return
 
-       cards = [await shop.plan_card(v) for v in available]
+    cards = [await shop.plan_card(v) for v in available]
     text = (
         "👋 Welcome, " + name + "!\n"
         "👑 <b>Premium Album Collection</b>\n\n"
