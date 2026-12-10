@@ -7,6 +7,7 @@ from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 from aiogram.types import BotCommand, BotCommandScopeChat, ErrorEvent
 
+
 import admin
 import admin_manage
 import broadcast
@@ -18,6 +19,7 @@ from util import esc
 
 USER_COMMANDS = [
     BotCommand(command="start", description="Start the bot"),
+    BotCommand(command="contact", description="📞 Contact support"),
     BotCommand(command="myplan", description="View your plan and link"),
     BotCommand(command="plans", description="See available plans"),
     BotCommand(command="help", description="How to pay and get support"),

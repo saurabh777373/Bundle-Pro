@@ -159,6 +159,19 @@ async def cmd_help(message: Message):
 
 
 # ================= buying =================
+
+@router.message(Command("contact"))
+async def cmd_contact(message: Message):
+    await db.upsert_user(message.from_user)
+    markup = support_kb()
+    if not markup:
+        await message.answer("Support is not available right now. Please try again later.")
+        return
+    await message.answer(
+        "Need help with payment, links or access?\nTap the button below to message support 👇",
+        reply_markup=markup,
+    )
+
 def parse_payload(payload: str):
     parts = payload.split(":")
     parts += ["0"] * (3 - len(parts))
