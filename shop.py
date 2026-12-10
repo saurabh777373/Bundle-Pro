@@ -46,7 +46,7 @@ async def plan_card(v) -> str:
 def pay_keyboard(views, skip_ids=()):
     rows = [
         [InlineKeyboardButton(
-            text="💳 Pay " + str(v["price"]) + " ⭐ - " + v["plan"]["name"],
+            text="💳 Pay " + str(v["price"]) + " ⭐",
             callback_data="pay:" + str(v["plan"]["id"]),
         )]
         for v in views if v["plan"]["id"] not in skip_ids

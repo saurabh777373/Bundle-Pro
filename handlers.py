@@ -48,6 +48,7 @@ async def cmd_start(message: Message):
 
     text = (
         "👋 Welcome, " + name + "!\n"
+
         "👑 <b>Premium Album Collection</b>\n\n"
         "✨ Premium content in one place.\n\n"
         "• 🎬 50,000+ Videos\n"
