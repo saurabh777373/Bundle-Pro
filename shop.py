@@ -1,5 +1,6 @@
 import db
 import config
+from config import settings
 from aiogram.types import LabeledPrice, InlineKeyboardButton, InlineKeyboardMarkup
 from util import esc, fmt_dt, kb
 
@@ -53,7 +54,7 @@ def pay_keyboard(views, skip_ids=()):
     if not rows:
         return None
     # Contact button below the Pay buttons
-    support = str(getattr(config, "SUPPORT_USERNAME", "") or "").lstrip("@")
+    support = str(getattr(config, "SUPPORT_USERNAME", "Sahil391") or "").lstrip("@")
     if support:
         rows.append([InlineKeyboardButton(text="📞 Contact", url="https://t.me/Vizkar47")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
