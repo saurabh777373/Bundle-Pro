@@ -22,7 +22,7 @@ USER_COMMANDS = [
     BotCommand(command="contact", description="📞 Contact "),
     BotCommand(command="myplan", description=" 📦 My Plans"),
     BotCommand(command="plans", description=" 🎁Memberships"),
-    BotCommand(command="help", description=" 📢How to get membership),
+    BotCommand(command="help", description=" 📢How to get membership"),
 ]
 OWNER_COMMANDS = USER_COMMANDS + [
     BotCommand(command="admin", description="👑 Owner panel"),
