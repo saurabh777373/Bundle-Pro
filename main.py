@@ -18,11 +18,11 @@ from config import settings
 from util import esc
 
 USER_COMMANDS = [
-    BotCommand(command="start", description="Start the bot"),
-    BotCommand(command="contact", description="📞 Contact support"),
-    BotCommand(command="myplan", description="View your plan and link"),
-    BotCommand(command="plans", description="See available plans"),
-    BotCommand(command="help", description="How to pay and get support"),
+    BotCommand(command="start", description=" 🔥 Start "),
+    BotCommand(command="contact", description="📞 Contact "),
+    BotCommand(command="myplan", description=" 📦 My Plans"),
+    BotCommand(command="plans", description=" 🎁Memberships"),
+    BotCommand(command="help", description=" 📢How to get membership),
 ]
 OWNER_COMMANDS = USER_COMMANDS + [
     BotCommand(command="admin", description="👑 Owner panel"),

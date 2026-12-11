@@ -48,7 +48,7 @@ async def cmd_start(message: Message):
 
     text = (
         "👋 Welcome, " + name + "!\n"
-
+        "                           \n"
         "👑 <b>Premium Album Collection</b>\n\n"
         "✨ Premium content in one place.\n\n"
         "• 🎬 50,000+ Videos\n"
@@ -129,27 +129,15 @@ async def cmd_myplan(message: Message, bot: Bot):
 @router.message(Command("help"))
 async def cmd_help(message: Message):
     await db.upsert_user(message.from_user)
-    hours = await db.get_setting("link_expiry_hours", "24")
-    lp = await link_price()
     text = (
-        "<b>How to pay with Telegram Stars</b>\n"
-        "1. Tap <b>Pay</b>. Telegram shows the payment screen.\n"
-        "2. If you don't have enough Stars, tap <b>Buy Stars</b> and choose an amount.\n"
-        "3. Complete the purchase with a payment method shown on your screen.\n"
-        "4. Tap <b>Pay</b> again to spend your Stars.\n"
-        "5. Your private access link arrives here in the chat.\n"
-        "💡 Buying Stars works best in the Telegram app on your phone.\n\n"
-        "<b>Paying with UPI</b>\n"
-        "Telegram decides which payment methods appear. If <b>UPI</b> is shown in the list, select it, "
-        "finish the payment in your UPI app, return to Telegram, and tap <b>Pay</b> again once your Stars "
-        "are added. If you don't see UPI, choose another option shown on your screen.\n\n"
-        "<b>About your access link</b>\n"
-        "• It works <b>only once</b>: when you join, it expires.\n"
-        "• It also expires after <b>" + hours + " hours</b>.\n"
-        "• Lost it or it expired? Send /myplan and tap the link button. Your first replacement is free; "
-        "after that a new link costs <b>" + str(lp) + " ⭐</b> " + await shop.approx_inr(lp) + ".\n"
-        "• If you have left the channel, you need to buy the plan again.\n\n"
-        "Need a person? Use the button below."
+        "💫 <b>How to pay with Telegram Stars</b>\n\n"
+        "1️⃣ Tap <b>Pay</b>. Telegram shows the payment screen. 💳\n\n"
+        "2️⃣ If you don't have enough Stars, tap <b>Buy Stars</b> and choose an amount. ⭐\n\n"
+        "3️⃣ Complete the purchase with a payment method shown on your screen. ✅\n\n"
+        "4️⃣ Tap <b>Pay</b> again to spend your Stars. 🔄\n\n"
+        "5️⃣ Your private access link arrives here in the chat. 🔗\n\n"
+        "💡 Buying Stars works best in the Telegram app on your phone. 📱\n\n"
+        "📞 For any query, contact admin @Sahil391"
     )
     await message.answer(text, reply_markup=support_kb())
 
