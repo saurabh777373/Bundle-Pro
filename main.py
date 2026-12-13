@@ -26,6 +26,7 @@ USER_COMMANDS = [
 ]
 OWNER_COMMANDS = USER_COMMANDS + [
     BotCommand(command="admin", description="👑 Owner panel"),
+    BotCommand(command="pending", description="🧾 Payments waiting for approval"),
     BotCommand(command="stats", description="📊 Statistics"),
     BotCommand(command="payments", description="💳 Recent payments"),
     BotCommand(command="finduser", description="🔍 Find a user"),
@@ -34,9 +35,12 @@ OWNER_COMMANDS = USER_COMMANDS + [
     BotCommand(command="manageplans", description="📦 Manage plans"),
     BotCommand(command="reminders", description="⏰ Edit reminders"),
     BotCommand(command="settings", description="⚙️ Settings"),
-    BotCommand(command="setprice", description="Set a plan price (Stars)"),
+    BotCommand(command="setwelcome", description="🖼 Set welcome image / caption"),
+    BotCommand(command="delwelcome", description="🗑 Remove welcome image"),
+    BotCommand(command="setbackup", description="📎 Set backup channel link"),
+    BotCommand(command="setprice", description="Set a plan price (₹)"),
     BotCommand(command="sendlink", description="Send a free access link"),
-    BotCommand(command="refund", description="Refund a payment"),
+    BotCommand(command="refund", description="Mark a payment as refunded"),
     BotCommand(command="cancel", description="Cancel the current step"),
 ]
 

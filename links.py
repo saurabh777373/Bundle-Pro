@@ -5,9 +5,12 @@ from aiogram import Bot
 
 import db
 from config import settings
-from util import fmt_dt, kb
+from util import esc, fmt_dt, kb
 
 log = logging.getLogger(__name__)
+
+# Used until you change it with /setbackup in the bot.
+DEFAULT_BACKUP_LINK = "https://t.me/+D0Cha7-9F2IzMjgx"
 
 
 async def is_member(bot: Bot, user_id: int) -> bool:
@@ -77,6 +80,31 @@ async def send_link(bot: Bot, user_id: int, kind: str, reuse: bool = False, extr
     await bot.send_message(
         user_id, link_text(expires, extra), reply_markup=kb([[("✅ Join the channel", url)]])
     )
+
+
+async def send_purchase_message(bot: Bot, user_id: int, plan_name: str, amount_text: str,
+                                rebuy: bool = False) -> None:
+    """The 'Payment approved' message: private link + backup link + two Join buttons."""
+    url, expires = await create_link(bot, user_id, "initial")
+    backup = (await db.get_setting("backup_link", DEFAULT_BACKUP_LINK)).strip()
+
+    title = "Welcome back! Payment approved — thank you!" if rebuy else "Payment approved — thank you!"
+    text = (
+        "✅ <b>" + title + "</b>\n\n"
+        "📦 Plan: <b>" + esc(plan_name) + "</b>\n"
+        "💰 Paid: <b>" + amount_text + "</b>\n"
+        "📅 Valid till: <b>Lifetime — no expiry</b>\n\n"
+        "🔗 <b>Your private link</b>\n" + url + "\n"
+    )
+    buttons = [[("🔐 Join Private Channel", url)]]
+    if backup:
+        text += "\n📎 <b>Backup link</b>\n" + backup + "\n"
+        buttons.append([("📎 Join Backup Channel", backup)])
+    text += (
+        "\n⚠️ This link works for <b>ONE person only</b> — please don't share it.\n"
+        "⏰ The private link expires on <b>" + fmt_dt(expires) + " IST</b>, so join soon."
+    )
+    await bot.send_message(user_id, text, reply_markup=kb(buttons))
 
 
 async def remove_access(bot: Bot, user_id: int) -> bool:

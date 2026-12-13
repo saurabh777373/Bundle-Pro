@@ -1,9 +1,10 @@
 import logging
 import re
+from datetime import datetime, timezone
 
 import asyncpg
 from aiogram import Router, F, Bot
-from aiogram.filters import Command
+from aiogram.filters import Command, CommandObject
 from aiogram.types import Message, CallbackQuery, ChatMemberUpdated
 
 import db
@@ -17,6 +18,7 @@ router = Router(name="user")
 router.message.filter(F.chat.type == "private")
 
 UTR_RE = re.compile(r"\b(\d{12})\b")
+OWNER = settings.owner_id
 
 
 async def link_price() -> int:
@@ -28,7 +30,7 @@ async def free_allowance() -> int:
 
 
 async def expiry_minutes() -> int:
-    return int(await db.get_setting("order_expiry_minutes", "60"))
+    return int(await db.get_setting("order_expiry_minutes", "1440"))
 
 
 def support_kb():
@@ -48,20 +50,18 @@ def is_owner(user_id: int) -> bool:
     return user_id == settings.owner_id
 
 
-# ================= basic commands =================
-@router.message(Command("start"))
-async def cmd_start(message: Message):
-    await db.upsert_user(message.from_user)
-    name = esc(message.from_user.first_name or "there")
-    owned = {r["plan_id"] for r in await db.owned_plans_list(message.from_user.id)}
+# ================= welcome =================
+async def send_welcome(bot: Bot, chat_id: int, user) -> None:
+    name = esc(user.first_name or "there")
+    owned = {r["plan_id"] for r in await db.owned_plans_list(user.id)}
     views = await shop.plan_views()
     available = [v for v in views if v["plan"]["id"] not in owned]
 
     if owned and not available:
-        await message.answer("👋 Welcome back, " + name + "!\n\nYou already have your plan. Send /myplan for details.")
+        await bot.send_message(chat_id, "👋 Welcome back, " + name + "!\n\nYou already have your plan. Send /myplan for details.")
         return
     if not views:
-        await message.answer("Hi " + name + "! No plans are available right now. Please check back soon.")
+        await bot.send_message(chat_id, "Hi " + name + "! No plans are available right now. Please check back soon.")
         return
 
     caption = (await db.get_setting("welcome_caption", db.DEFAULT_WELCOME)).replace("{name}", name)
@@ -71,21 +71,38 @@ async def cmd_start(message: Message):
     markup = shop.pay_keyboard(available)
 
     image = await db.get_setting("welcome_image", "")
-    if image and len(caption) <= 1024:
+    if image:
         try:
-            await message.answer_photo(image, caption=caption, reply_markup=markup)
+            if len(caption) <= 1024:
+                await bot.send_photo(chat_id, image, caption=caption, reply_markup=markup)
+            else:                       # caption too long for a photo: photo first, text + button below
+                await bot.send_photo(chat_id, image)
+                await bot.send_message(chat_id, caption, reply_markup=markup)
             return
         except Exception:
             log.exception("Welcome image failed, falling back to text")
-    await message.answer(caption, reply_markup=markup)
+    await bot.send_message(chat_id, caption, reply_markup=markup)
 
 
-# ---- owner: set the welcome image / caption (no code needed) ----
-@router.message(F.photo, F.caption.startswith("/setwelcome"), F.from_user.id == settings.owner_id)
+@router.message(Command("start"))
+async def cmd_start(message: Message, bot: Bot):
+    await db.upsert_user(message.from_user)
+    await send_welcome(bot, message.chat.id, message.from_user)
+
+
+@router.callback_query(F.data == "plans")
+async def cb_plans_back(call: CallbackQuery, bot: Bot):
+    await db.upsert_user(call.from_user)
+    await call.answer()
+    await send_welcome(bot, call.from_user.id, call.from_user)
+
+
+# ---- owner: welcome image / caption / backup link (no code needed) ----
+@router.message(F.photo, F.caption.startswith("/setwelcome"), F.from_user.id == OWNER)
 async def set_welcome_photo(message: Message):
     cap = re.sub(r"^/setwelcome(@\w+)?\s*", "", message.html_text or "").strip()
-    if len(message.caption or "") > 1100 or (cap and len(cap) > 1024 + 400):
-        await message.answer("❌ Caption is too long. Telegram allows about 1024 characters under a photo.")
+    if len(cap) > 1500:
+        await message.answer("❌ Caption is too long. Please keep it under about 1000 characters.")
         return
     await db.set_setting("welcome_image", message.photo[-1].file_id)
     if cap:
@@ -96,7 +113,7 @@ async def set_welcome_photo(message: Message):
     )
 
 
-@router.message(Command("setwelcome"), F.from_user.id == settings.owner_id)
+@router.message(Command("setwelcome"), F.from_user.id == OWNER)
 async def set_welcome_text(message: Message):
     cap = re.sub(r"^/setwelcome(@\w+)?\s*", "", message.html_text or "").strip()
     if not cap:
@@ -112,12 +129,34 @@ async def set_welcome_text(message: Message):
     await message.answer("✅ Welcome caption updated. Send /start to preview.")
 
 
-@router.message(Command("delwelcome"), F.from_user.id == settings.owner_id)
+@router.message(Command("delwelcome"), F.from_user.id == OWNER)
 async def del_welcome(message: Message):
     await db.set_setting("welcome_image", "")
     await message.answer("✅ Welcome image removed. /start will show text only.")
 
 
+@router.message(Command("setbackup"), F.from_user.id == OWNER)
+async def set_backup(message: Message, command: CommandObject):
+    arg = (command.args or "").strip()
+    current = (await db.get_setting("backup_link", links.DEFAULT_BACKUP_LINK)).strip()
+    if not arg:
+        await message.answer(
+            "<b>Backup channel link</b>\nCurrent: " + (esc(current) if current else "none (hidden)") +
+            "\n\nChange: <code>/setbackup https://t.me/+xxxx</code>\nHide it: <code>/setbackup off</code>"
+        )
+        return
+    if arg.lower() == "off":
+        await db.set_setting("backup_link", "")
+        await message.answer("✅ Backup link removed from purchase messages.")
+        return
+    if not arg.startswith("https://t.me/"):
+        await message.answer("❌ The link must start with https://t.me/")
+        return
+    await db.set_setting("backup_link", arg)
+    await message.answer("✅ Backup link updated.")
+
+
+# ================= basic commands =================
 @router.message(Command("plans"))
 async def cmd_plans(message: Message):
     await db.upsert_user(message.from_user)
@@ -197,7 +236,8 @@ async def cmd_help(message: Message):
         "2️⃣ Scan it with GPay, PhonePe, Paytm or any UPI app, and pay the exact amount shown. ✅\n"
         "   (On one phone? Take a screenshot of the QR, open your UPI app and scan from the gallery, "
         "or pay to the UPI ID shown.)\n\n"
-        "3️⃣ Send the <b>payment screenshot</b> here, or the 12-digit <b>UTR</b> number. 🧾\n\n"
+        "3️⃣ Tap <b>“I have made the payment”</b> and send the <b>payment screenshot</b> "
+        "(or the 12-digit <b>UTR</b> number). 🧾\n\n"
         "4️⃣ We verify it, and your private access link arrives here in the chat. 🔗\n\n"
         "🔗 <b>About links</b>\n"
         "• Each link works <b>once</b> and expires, so don't share it.\n"
@@ -273,6 +313,39 @@ async def cb_rebuy(call: CallbackQuery, bot: Bot):
     plan, price, offer = await shop.price_for(plan_id)
     await call.answer()
     await start_order(bot, uid, "rebuy", plan_id, price, offer["id"] if offer else 0, plan["name"])
+
+
+@router.callback_query(F.data.startswith("paid:"))
+async def cb_paid(call: CallbackQuery):
+    """User tapped 'I have made the payment'."""
+    pid = int(call.data.split(":")[1])
+    p = await db.get_payment(pid)
+    if not p or p["user_id"] != call.from_user.id:
+        await call.answer("Order not found.", show_alert=True)
+        return
+    await call.answer()
+    st = p["status"]
+    if st == "paid":
+        await call.message.answer("✅ This order is already approved. Send /myplan to see your plan.")
+    elif st == "proof":
+        await call.message.answer(
+            "⏳ We already have your proof for order <code>" + p["charge_id"] + "</code> and are verifying it.\n"
+            "You can send another screenshot or the UTR if you want to add more details.",
+            reply_markup=support_kb(),
+        )
+    elif st == "pending" and p["expires_at"] > datetime.now(timezone.utc):
+        await call.message.answer(
+            "📸 Please send your <b>payment screenshot</b> here now.\n"
+            "You can also type the 12-digit <b>UTR / transaction ID</b>.\n\n"
+            "Order: <code>" + p["charge_id"] + "</code> - " + shop.inr(p["amount_stars"])
+        )
+    else:
+        await call.message.answer(
+            "This order is closed or has expired.\n"
+            "• To pay again, tap Pay in /start.\n"
+            "• If you already paid, contact support with your screenshot.",
+            reply_markup=support_kb(),
+        )
 
 
 @router.callback_query(F.data == "getlink")
@@ -407,13 +480,21 @@ async def send_owner_review(bot: Bot, row, user):
         log.exception("Could not alert owner about payment %s", row["id"])
 
 
-@router.message(F.photo, F.from_user.id != settings.owner_id)
+@router.message(F.photo, F.from_user.id != OWNER)
 async def on_proof_photo(message: Message, bot: Bot):
     m = UTR_RE.search(message.caption or "")
     await submit_proof(message, bot, m.group(1) if m else None, message.photo[-1].file_id)
 
 
-@router.message(F.text.regexp(r"^\s*\d{12}\s*$"), F.from_user.id != settings.owner_id)
+@router.message(F.document, F.from_user.id != OWNER)
+async def on_proof_document(message: Message):
+    await message.answer(
+        "Please send the screenshot as a normal <b>photo</b> (not as a file), "
+        "or type the 12-digit UTR number."
+    )
+
+
+@router.message(F.text.regexp(r"^\s*\d{12}\s*$"), F.from_user.id != OWNER)
 async def on_proof_utr(message: Message, bot: Bot):
     await submit_proof(message, bot, message.text.strip(), None)
 
@@ -472,37 +553,37 @@ async def cb_reject(call: CallbackQuery, bot: Bot):
 async def finalize_payment(bot: Bot, row):
     """Runs once, right after the owner approves an order."""
     uid, kind = row["user_id"], row["kind"]
+    amount = shop.inr(row["amount_stars"])
     if row["offer_id"]:
         await db.use_offer(row["offer_id"])
     if kind in ("plan", "rebuy"):
         await db.reset_channel_state(uid)
 
     try:
-        await bot.send_message(
-            uid,
-            "✅ <b>Payment approved!</b>" + (" Welcome back!" if kind == "rebuy" else "") +
-            "\n\nReceipt #" + str(row["id"]) + " - " + shop.inr(row["amount_stars"]) + "\n"
-            "Send /myplan any time to see your plan.",
-        )
-    except Exception:
-        log.exception("Could not message user %s after approval", uid)
-
-    try:
-        await links.send_link(bot, uid, "paid" if kind == "link" else "initial")
+        if kind == "link":
+            await bot.send_message(
+                uid, "✅ <b>Payment approved!</b>\n\nReceipt #" + str(row["id"]) + " - " + amount
+            )
+            await links.send_link(bot, uid, "paid")
+        else:
+            plan = await db.get_plan(row["plan_id"])
+            await links.send_purchase_message(
+                bot, uid, plan["name"] if plan else "Lifetime Access", amount, rebuy=(kind == "rebuy")
+            )
     except Exception as e:
-        log.exception("Could not create invite link for %s", uid)
+        log.exception("Could not create/send invite link for %s", uid)
         try:
             await bot.send_message(
                 uid,
-                "Your payment is approved, but we could not create your link automatically. "
+                "✅ Your payment is approved, but we could not send your link automatically. "
                 "Our team has been alerted. Please send /help and contact support.",
             )
         except Exception:
             pass
         await notify_owner(
             bot,
-            "⚠️ Link creation FAILED for user <code>" + str(uid) + "</code> after payment #" + str(row["id"]) +
-            ".\nError: " + esc(e) + "\nCheck the bot is a channel admin with 'Invite users', "
+            "⚠️ Link creation/sending FAILED for user <code>" + str(uid) + "</code> after payment #" +
+            str(row["id"]) + ".\nError: " + esc(e) + "\nCheck the bot is a channel admin with 'Invite users', "
             "then run /sendlink " + str(uid),
         )
 

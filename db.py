@@ -19,6 +19,8 @@ CREATE TABLE IF NOT EXISTS users (
 );
 ALTER TABLE users ADD COLUMN IF NOT EXISTS ever_joined BOOLEAN NOT NULL DEFAULT FALSE;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS left_at TIMESTAMPTZ;
+ALTER TABLE payments ADD COLUMN IF NOT EXISTS owner_nudged_at TIMESTAMPTZ;
+ALTER TABLE payments ADD COLUMN IF NOT EXISTS user_nudged_at TIMESTAMPTZ;
 
 -- NOTE: price_stars / amount_stars / offer_price_stars now hold RUPEES (names kept for compatibility)
 CREATE TABLE IF NOT EXISTS plans (
@@ -713,6 +715,37 @@ async def reminder_performance():
         """
     )
 
+async def proofs_needing_owner_nudge(minutes: int):
+    return await pool.fetch(
+        """
+        SELECT p.*, u.first_name, u.last_name, u.username
+        FROM payments p JOIN users u ON u.telegram_id = p.user_id
+        WHERE p.status = 'proof' AND p.owner_nudged_at IS NULL
+          AND p.submitted_at <= now() - make_interval(mins => $1::int)
+        ORDER BY p.submitted_at LIMIT 20
+        """,
+        minutes,
+    )
+
+
+async def mark_owner_nudged(ids) -> None:
+    await pool.execute("UPDATE payments SET owner_nudged_at = now() WHERE id = ANY($1::int[])", list(ids))
+
+
+async def proofs_needing_user_nudge(minutes: int):
+    return await pool.fetch(
+        """
+        SELECT * FROM payments
+        WHERE status = 'proof' AND user_nudged_at IS NULL
+          AND submitted_at <= now() - make_interval(mins => $1::int)
+        ORDER BY submitted_at LIMIT 20
+        """,
+        minutes,
+    )
+
+
+async def mark_user_nudged(payment_id: int) -> None:
+    await pool.execute("UPDATE payments SET user_nudged_at = now() WHERE id = $1", payment_id)
 
 # ================= broadcast =================
 async def audience_ids(audience: str):
