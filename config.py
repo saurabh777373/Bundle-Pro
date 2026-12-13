@@ -23,6 +23,8 @@ class Settings:
     channel_id: int = _normalize_channel_id(_require("CHANNEL_ID"))
     database_url: str = _require("DATABASE_URL")
     support_username: str = os.getenv("SUPPORT_USERNAME", "").lstrip("@")
+    upi_id: str = _require("UPI_ID")
+    upi_name: str = os.getenv("UPI_NAME", "Premium Access")
 
 
 settings = Settings()

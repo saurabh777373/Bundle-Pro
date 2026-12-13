@@ -1,3 +1,5 @@
+import secrets
+
 import asyncpg
 from config import settings
 
@@ -18,6 +20,7 @@ CREATE TABLE IF NOT EXISTS users (
 ALTER TABLE users ADD COLUMN IF NOT EXISTS ever_joined BOOLEAN NOT NULL DEFAULT FALSE;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS left_at TIMESTAMPTZ;
 
+-- NOTE: price_stars / amount_stars / offer_price_stars now hold RUPEES (names kept for compatibility)
 CREATE TABLE IF NOT EXISTS plans (
     id          SERIAL PRIMARY KEY,
     name        TEXT NOT NULL,
@@ -37,12 +40,19 @@ CREATE TABLE IF NOT EXISTS payments (
     user_id      BIGINT NOT NULL REFERENCES users(telegram_id),
     plan_id      INTEGER NOT NULL REFERENCES plans(id),
     kind         TEXT NOT NULL DEFAULT 'plan',      -- plan | rebuy | link
-    amount_stars INTEGER NOT NULL,
-    charge_id    TEXT NOT NULL UNIQUE,
-    status       TEXT NOT NULL DEFAULT 'paid',      -- paid | refunded
+    amount_stars INTEGER NOT NULL,                  -- rupees
+    charge_id    TEXT NOT NULL UNIQUE,              -- order code, e.g. ORD1A2B3C4D
+    status       TEXT NOT NULL DEFAULT 'paid',      -- pending | proof | paid | rejected | expired | refunded
     created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS payments_user_idx ON payments(user_id);
+ALTER TABLE payments ADD COLUMN IF NOT EXISTS utr TEXT;
+ALTER TABLE payments ADD COLUMN IF NOT EXISTS proof_file_id TEXT;
+ALTER TABLE payments ADD COLUMN IF NOT EXISTS offer_id INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE payments ADD COLUMN IF NOT EXISTS submitted_at TIMESTAMPTZ;
+ALTER TABLE payments ADD COLUMN IF NOT EXISTS decided_at TIMESTAMPTZ;
+ALTER TABLE payments ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ;
+CREATE UNIQUE INDEX IF NOT EXISTS payments_utr_uq ON payments(utr) WHERE utr IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS invite_links (
     id          SERIAL PRIMARY KEY,
@@ -108,12 +118,31 @@ SELECT * FROM (
 WHERE status = 'paid';
 """
 
+DEFAULT_WELCOME = (
+    "👋 Welcome, {name}!\n\n"
+    "👑 <b>Premium Album Collection</b>\n\n"
+    "✨ Premium content in one place.\n\n"
+    "• 🎬 50,000+ Videos\n"
+    "• 📂 323+ Categories\n"
+    "• 🔥 Viral Videos\n"
+    "• 🇮🇳 Desi Content\n"
+    "• 🎧 Best Audio Quality\n"
+    "• 📺 HD Quality Videos\n"
+    "• ⚡ Instant Access\n"
+    "• ✅ One-Time Payment\n"
+    "• ✅ No Monthly Subscription\n"
+    "• ♾️ Lifetime Membership"
+)
+
 DEFAULT_SETTINGS = {
-    "link_price_stars": "30",        # about Rs 49, adjust after checking Stars price
+    "link_price_stars": "49",          # rupees, price of a new link after the free one
     "link_expiry_hours": "24",
     "free_links_per_user": "1",
-    "inr_per_star": "1.64",          # only used for the Rs estimates shown in messages
+    "inr_per_star": "1.64",            # no longer used, kept so old Settings screens don't break
     "reminders_enabled": "1",
+    "order_expiry_minutes": "60",      # how long a UPI QR order stays valid
+    "welcome_caption": DEFAULT_WELCOME,
+    "welcome_image": "",               # Telegram file_id, set with /setwelcome
 }
 
 DEFAULT_REMINDERS = [
@@ -137,12 +166,19 @@ async def init() -> None:
                 "INSERT INTO plans (name, description, price_stars) VALUES ($1, $2, $3)",
                 "Lifetime Access",
                 "One-time payment. Lifetime access to our private channel.",
-                183,
+                299,
             )
         for k, v in DEFAULT_SETTINGS.items():
             await conn.execute(
                 "INSERT INTO settings (key, value) VALUES ($1, $2) ON CONFLICT DO NOTHING", k, v
             )
+        # one-time move from Stars prices to rupee prices
+        if not await conn.fetchval("SELECT 1 FROM settings WHERE key = 'upi_migrated'"):
+            await conn.execute("UPDATE plans SET price_stars = 299 WHERE price_stars = 183")
+            await conn.execute(
+                "UPDATE settings SET value = '49' WHERE key = 'link_price_stars' AND value = '30'"
+            )
+            await conn.execute("INSERT INTO settings (key, value) VALUES ('upi_migrated', '1')")
         if await conn.fetchval("SELECT COUNT(*) FROM reminders") == 0:
             for kind, delay, text in DEFAULT_REMINDERS:
                 await conn.execute(
@@ -303,7 +339,7 @@ async def use_offer(offer_id: int) -> None:
     await pool.execute("UPDATE offers SET uses = uses + 1 WHERE id = $1", offer_id)
 
 
-# ================= payments =================
+# ================= payments / orders =================
 async def owned_plans_list(user_id: int):
     return await pool.fetch(
         """
@@ -323,15 +359,96 @@ async def current_plan_payment(user_id: int, plan_id: int | None = None):
     return None
 
 
-async def record_payment(user_id, plan_id, kind, amount, charge_id):
-    return await pool.fetchval(
+async def create_order(user_id, plan_id, kind, amount, offer_id, expiry_minutes):
+    """New UPI order, waiting for the user to pay and send proof."""
+    code = "ORD" + secrets.token_hex(4).upper()
+    return await pool.fetchrow(
         """
-        INSERT INTO payments (user_id, plan_id, kind, amount_stars, charge_id)
-        VALUES ($1, $2, $3, $4, $5)
-        ON CONFLICT (charge_id) DO NOTHING
-        RETURNING id
+        INSERT INTO payments (user_id, plan_id, kind, amount_stars, charge_id, status, offer_id, expires_at)
+        VALUES ($1, $2, $3, $4, $5, 'pending', $6, now() + make_interval(mins => $7::int))
+        RETURNING *
         """,
-        user_id, plan_id, kind, amount, charge_id,
+        user_id, plan_id, kind, amount, code, offer_id, expiry_minutes,
+    )
+
+
+async def open_order(user_id: int):
+    """The user's latest live order: proof waiting for review, or a QR that hasn't expired."""
+    return await pool.fetchrow(
+        """
+        SELECT * FROM payments
+        WHERE user_id = $1
+          AND (status = 'proof' OR (status = 'pending' AND expires_at > now()))
+        ORDER BY id DESC LIMIT 1
+        """,
+        user_id,
+    )
+
+
+async def expire_stale_orders() -> None:
+    await pool.execute(
+        "UPDATE payments SET status = 'expired' WHERE status = 'pending' AND expires_at <= now()"
+    )
+
+
+async def expire_order(payment_id: int) -> None:
+    await pool.execute(
+        "UPDATE payments SET status = 'expired' WHERE id = $1 AND status = 'pending'", payment_id
+    )
+
+
+async def utr_taken(utr: str, exclude_id: int = 0) -> bool:
+    return bool(await pool.fetchval(
+        "SELECT 1 FROM payments WHERE utr = $1 AND id <> $2", utr, exclude_id
+    ))
+
+
+async def set_proof(payment_id: int, utr, file_id):
+    return await pool.fetchrow(
+        """
+        UPDATE payments
+        SET utr = COALESCE($2, utr), proof_file_id = COALESCE($3, proof_file_id),
+            status = 'proof', submitted_at = now()
+        WHERE id = $1 AND status IN ('pending', 'proof')
+        RETURNING *
+        """,
+        payment_id, utr, file_id,
+    )
+
+
+async def approve_payment(payment_id: int):
+    """Owner approved. Returns the row only the first time (protects against double taps)."""
+    return await pool.fetchrow(
+        """
+        UPDATE payments SET status = 'paid', decided_at = now(), created_at = now()
+        WHERE id = $1 AND status IN ('pending', 'proof')
+        RETURNING *
+        """,
+        payment_id,
+    )
+
+
+async def reject_payment(payment_id: int):
+    return await pool.fetchrow(
+        """
+        UPDATE payments SET status = 'rejected', decided_at = now()
+        WHERE id = $1 AND status IN ('pending', 'proof')
+        RETURNING *
+        """,
+        payment_id,
+    )
+
+
+async def pending_payments(limit: int = 20):
+    """Proofs waiting for the owner's decision."""
+    return await pool.fetch(
+        """
+        SELECT p.*, u.first_name, u.last_name, u.username
+        FROM payments p JOIN users u ON u.telegram_id = p.user_id
+        WHERE p.status = 'proof'
+        ORDER BY p.submitted_at ASC LIMIT $1
+        """,
+        limit,
     )
 
 
@@ -457,7 +574,8 @@ async def stats_overview() -> dict:
           COUNT(*) FILTER (WHERE status='refunded') AS refunded_n,
           COALESCE(SUM(amount_stars) FILTER (WHERE status='paid' AND created_at >= {IST_TODAY}), 0) AS today_rev,
           COALESCE(SUM(amount_stars) FILTER (WHERE status='paid' AND created_at >= now() - interval '7 days'), 0) AS week_rev,
-          COALESCE(SUM(amount_stars) FILTER (WHERE status='paid' AND created_at >= now() - interval '30 days'), 0) AS month_rev
+          COALESCE(SUM(amount_stars) FILTER (WHERE status='paid' AND created_at >= now() - interval '30 days'), 0) AS month_rev,
+          COUNT(*) FILTER (WHERE status='proof') AS awaiting_n
         FROM payments
         """
     )
@@ -522,13 +640,15 @@ async def log_reminder(user_id: int, reminder_id: int, ref_id: int = 0) -> None:
 
 
 async def due_unpaid(reminder_id: int, delay: int, limit: int = 40):
-    """Started the bot, never bought anything, delay passed, not reminded yet (48h grace window)."""
+    """Started the bot, never bought anything, delay passed, not reminded yet (48h grace window).
+    Unapproved orders (pending/proof/rejected/expired) do not count as a purchase."""
     return await pool.fetch(
         """
         SELECT u.telegram_id AS user_id, u.first_name FROM users u
         WHERE NOT u.is_blocked
           AND NOT EXISTS (SELECT 1 FROM payments p
-                          WHERE p.user_id = u.telegram_id AND p.kind IN ('plan','rebuy'))
+                          WHERE p.user_id = u.telegram_id AND p.kind IN ('plan','rebuy')
+                            AND p.status IN ('paid','refunded','proof'))
           AND u.joined_at + make_interval(mins => $2::int) <= now()
           AND u.joined_at + make_interval(mins => $2::int) > now() - interval '2 days'
           AND NOT EXISTS (SELECT 1 FROM reminder_log l
@@ -619,7 +739,7 @@ async def export_payments(since):
     return await pool.fetch(
         """
         SELECT p.id, p.created_at, p.user_id, u.username, u.first_name, p.plan_id,
-               p.kind, p.amount_stars, p.status, p.charge_id
+               p.kind, p.amount_stars, p.status, p.charge_id, p.utr
         FROM payments p JOIN users u ON u.telegram_id = p.user_id
         WHERE ($1::timestamptz IS NULL OR p.created_at >= $1)
         ORDER BY p.created_at DESC
