@@ -63,7 +63,7 @@ def link_text(expires, extra: str = "") -> str:
         "• This link works <b>only once</b>. The moment you join, it expires.\n"
         "• It also expires on <b>" + fmt_dt(expires) + " IST</b>.\n"
         "• Don't share it, and open it only on the Telegram account you want to join with.\n"
-        "• Replacement links are limited: the first replacement is free, further ones are paid."
+        "• A replacement link costs ₹49, so keep this one safe."
     )
     if extra:
         text += "\n\n" + extra
@@ -101,7 +101,7 @@ async def send_purchase_message(bot: Bot, user_id: int, plan_name: str, amount_t
         text += "\n📎 <b>Backup link</b>\n" + backup + "\n"
         buttons.append([("📎 Join Backup Channel", backup)])
     text += (
-        "\n⚠️ This link works for <b>ONE person only</b> — please don't share it.\n"
+        "\n⚠️ This link works for <b>ONE person only</b> — please don't share it.\n\n"
         "⏰ The private link expires on <b>" + fmt_dt(expires) + " IST</b>, so join soon."
     )
     await bot.send_message(user_id, text, reply_markup=kb(buttons))

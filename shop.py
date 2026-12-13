@@ -85,7 +85,7 @@ def upi_uri(amount: int, order_code: str) -> str:
     params = {
         "pa": settings.upi_id,
         "pn": settings.upi_name,
-        "am": "%.2f" % amount,
+        "am": str(int(amount)),
         "cu": "INR",
         "tn": order_code,
     }

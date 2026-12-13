@@ -781,7 +781,7 @@ async def export_payments(since):
         WHERE ($1::timestamptz IS NULL OR p.created_at >= $1)
           AND p.status NOT IN ('pending', 'expired')
         ORDER BY p.created_at DESC
-        """,
+        """,	
         since,
     )
 

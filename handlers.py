@@ -19,6 +19,7 @@ router.message.filter(F.chat.type == "private")
 
 UTR_RE = re.compile(r"\b(\d{12})\b")
 OWNER = settings.owner_id
+_awaiting_welcome_photo = False      # True after the owner sends /setwelcome with no text
 
 
 async def link_price() -> int:
@@ -98,35 +99,41 @@ async def cb_plans_back(call: CallbackQuery, bot: Bot):
 
 
 # ---- owner: welcome image / caption / backup link (no code needed) ----
-@router.message(F.photo, F.caption.startswith("/setwelcome"), F.from_user.id == OWNER)
-async def set_welcome_photo(message: Message):
+@router.message(Command("setwelcome"), F.from_user.id == OWNER)
+async def set_welcome_cmd(message: Message):
+    global _awaiting_welcome_photo
     cap = re.sub(r"^/setwelcome(@\w+)?\s*", "", message.html_text or "").strip()
-    if len(cap) > 1500:
+    if cap:
+        await db.set_setting("welcome_caption", cap)
+        await message.answer("✅ Welcome caption updated. Send /start to preview.")
+        return
+    _awaiting_welcome_photo = True
+    await message.answer(
+        "📸 Now send the welcome <b>photo</b> (as a normal photo, not a file).\n"
+        "If you add a caption to it, that caption becomes the welcome text.\n"
+        "Use {name} for the user's first name."
+    )
+
+
+@router.message(F.photo, F.from_user.id == OWNER)
+async def owner_photo(message: Message):
+    global _awaiting_welcome_photo
+    log.info("Owner photo received, caption=%r", message.caption)
+    cap_raw = message.caption or ""
+    if not cap_raw.startswith("/setwelcome") and not _awaiting_welcome_photo:
+        return                                           # not setting a welcome image
+    cap = re.sub(r"^/setwelcome(@\w+)?\s*", "", message.html_text or "").strip()
+    if len(cap) > 1000:
         await message.answer("❌ Caption is too long. Please keep it under about 1000 characters.")
         return
     await db.set_setting("welcome_image", message.photo[-1].file_id)
+    _awaiting_welcome_photo = False
     if cap:
         await db.set_setting("welcome_caption", cap)
     await message.answer(
         "✅ Welcome image saved" + (" with the new caption." if cap else ". Caption unchanged.") +
-        "\nUse {name} in the caption for the user's first name. Send /start to preview."
+        "\nSend /start to preview."
     )
-
-
-@router.message(Command("setwelcome"), F.from_user.id == OWNER)
-async def set_welcome_text(message: Message):
-    cap = re.sub(r"^/setwelcome(@\w+)?\s*", "", message.html_text or "").strip()
-    if not cap:
-        await message.answer(
-            "<b>Welcome message</b>\n\n"
-            "• Send a <b>photo</b> with the caption starting with <code>/setwelcome</code> followed by your text.\n"
-            "• Or send <code>/setwelcome your new caption</code> to change only the text.\n"
-            "• <code>/delwelcome</code> removes the image.\n"
-            "• Use {name} for the user's first name. Keep it under 1024 characters."
-        )
-        return
-    await db.set_setting("welcome_caption", cap)
-    await message.answer("✅ Welcome caption updated. Send /start to preview.")
 
 
 @router.message(Command("delwelcome"), F.from_user.id == OWNER)
@@ -241,7 +248,7 @@ async def cmd_help(message: Message):
         "4️⃣ We verify it, and your private access link arrives here in the chat. 🔗\n\n"
         "🔗 <b>About links</b>\n"
         "• Each link works <b>once</b> and expires, so don't share it.\n"
-        "• Your first replacement link is free, further ones are paid.\n"
+        "• A new replacement link costs ₹49. Contact support if you need help.\n"
         "• If you leave the channel, you must buy the plan again.\n\n"
         + contact
     )
@@ -379,10 +386,13 @@ async def cb_getlink(call: CallbackQuery, bot: Bot):
             await links.send_link(bot, uid, "replacement", extra=note)
         else:
             lp = await link_price()
+            rows = [[("💳 Pay " + shop.inr(lp) + " for a new link", "buylink")]]
+            if settings.support_username:
+                rows.append([("📞 Contact support", "https://t.me/" + settings.support_username.lstrip("@"))])
             await call.message.answer(
-                "You've used your free replacement link.\n"
-                "A new single-use link costs <b>" + shop.inr(lp) + "</b>.",
-                reply_markup=kb([[("💳 Pay " + shop.inr(lp) + " for a new link", "buylink")]]),
+                "🔗 A new single-use access link costs <b>" + shop.inr(lp) + "</b>.\n\n"
+                "Tap below to pay, or contact support if you need help.",
+                reply_markup=kb(rows),
             )
     except Exception as e:
         log.exception("Link creation failed for %s", uid)
