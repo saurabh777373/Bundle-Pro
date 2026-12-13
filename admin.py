@@ -21,6 +21,8 @@ router.callback_query.filter(F.from_user.id == settings.owner_id)
 
 PAGE = 8
 PERIODS = [("today", "Today"), ("week", "7 days"), ("month", "30 days"), ("all", "All")]
+STATUS_ICON = {"paid": "✅", "refunded": "↩️", "proof": "🕒", "pending": "⏳",
+               "rejected": "❌", "expired": "⌛"}
 
 
 class Find(StatesGroup):
@@ -32,9 +34,10 @@ class Msg(StatesGroup):
 
 
 # ================= menu =================
-def menu_kb():
+def menu_kb(pending: int = 0):
     return kb([
         [("📊 Statistics", "a:stats"), ("💳 Payments", "a:pay:today:0")],
+        [("🧾 Pending payments" + (" (" + str(pending) + ")" if pending else ""), "a:pend")],
         [("🔍 Find user", "a:find"), ("📢 Broadcast", "a:bc")],
         [("🎁 Offers", "a:offers"), ("📦 Plans", "a:plans")],
         [("⏰ Reminders", "a:rem"), ("⚙️ Settings", "a:set")],
@@ -49,8 +52,9 @@ async def show_menu(target, bot: Bot):
         chan = "✅ admin, can invite" if ok else "❌ status: " + cm.status + " (needs admin with 'Invite users')"
     except Exception as e:
         chan = "❌ cannot access channel (" + esc(e) + ")"
+    pending = len(await db.pending_payments(50))
     await show(target, "<b>👑 Owner panel</b>\nChannel <code>" + str(settings.channel_id) +
-               "</code>: " + chan + "\n\nChoose a section:", menu_kb())
+               "</code>: " + chan + "\n\nChoose a section:", menu_kb(pending))
 
 
 @router.message(Command("admin"))
@@ -74,13 +78,7 @@ async def cb_menu(call: CallbackQuery, bot: Bot, state: FSMContext):
 # ================= statistics =================
 async def stats_text() -> str:
     s = await db.stats_overview()
-    try:
-        rate = float(await db.get_setting("inr_per_star", "0") or 0)
-    except ValueError:
-        rate = 0
-
-    def money(n):
-        return str(n) + " ⭐" + (" (≈ ₹" + format(round(n * rate), ",") + ")" if rate else "")
+    money = shop.inr
 
     conv = (s["paid_users"] / s["total"] * 100) if s["total"] else 0
     lines = [
@@ -102,6 +100,7 @@ async def stats_text() -> str:
         "Re-purchases: " + str(s["rebuy_n"]) + " - " + money(s["rebuy_rev"]),
         "New links: " + str(s["link_n"]) + " (" + str(s["link_buyers"]) + " buyers) - " + money(s["link_rev"]),
         "Refunded: " + str(s["refunded_n"]) + " - " + money(s["refunded"]),
+        "🕒 Awaiting your approval: <b>" + str(s["awaiting_n"]) + "</b>",
     ]
     perf = await db.reminder_performance()
     rows = [r for r in perf if r["sent"]]
@@ -109,7 +108,6 @@ async def stats_text() -> str:
         lines += ["", "<b>Reminder results</b> (sent → paid afterwards)"]
         for r in rows:
             lines.append("#" + str(r["id"]) + " " + r["kind"] + ": " + str(r["sent"]) + " → " + str(r["paid_after"]))
-    lines += ["", "<i>₹ figures are estimates from the ₹-per-Star rate in Settings.</i>"]
     return "\n".join(lines)
 
 
@@ -133,19 +131,58 @@ async def cb_stats(call: CallbackQuery):
 @router.callback_query(F.data == "a:daily")
 async def cb_daily(call: CallbackQuery):
     rows = await db.daily_stats(14)
-    lines = ["Date     New  Sales  Stars"]
+    lines = ["Date     New  Sales  Rupees"]
     for r in rows:
         lines.append(r["day"].strftime("%d %b").ljust(8) + str(r["new_users"]).rjust(4) +
-                     str(r["sales"]).rjust(7) + str(r["stars"]).rjust(7))
+                     str(r["sales"]).rjust(7) + str(r["stars"]).rjust(8))
     await show(call, "<b>📅 Last 14 days</b> (IST)\n<pre>" + "\n".join(lines) + "</pre>",
                kb([[("⬅️ Back", "a:stats")]]))
 
 
+# ================= pending payments (waiting for approval) =================
+async def show_pending(target):
+    rows = await db.pending_payments(20)
+    lines = ["<b>🧾 Waiting for your approval</b> (" + str(len(rows)) + ")", ""]
+    btns = []
+    for p in rows:
+        lines.append("#" + str(p["id"]) + " " + esc(user_label(p)) + " · " + p["kind"] + " · " +
+                     shop.inr(p["amount_stars"]) + " · sent " + fmt_dt(p["submitted_at"]))
+        btns.append([("🔎 #" + str(p["id"]) + " " + user_label(p) + " " + shop.inr(p["amount_stars"]),
+                      "a:pd:" + str(p["id"]))])
+    if not rows:
+        lines.append("Nothing waiting. 🎉")
+    btns.append([("🔄 Refresh", "a:pend"), ("🏠 Menu", "a:menu")])
+    await show(target, "\n".join(lines), kb(btns))
+
+
+@router.message(Command("pending"))
+async def cmd_pending(message: Message):
+    await show_pending(message)
+
+
+@router.callback_query(F.data == "a:pend")
+async def cb_pending(call: CallbackQuery):
+    await show_pending(call)
+
+
+@router.callback_query(F.data.startswith("a:ps:"))
+async def cb_show_proof(call: CallbackQuery):
+    p = await db.get_payment(int(call.data.split(":")[2]))
+    if not p or not p["proof_file_id"]:
+        await call.answer("No screenshot saved for this payment.", show_alert=True)
+        return
+    await call.message.answer_photo(
+        p["proof_file_id"],
+        caption="Screenshot for #" + str(p["id"]) + " - " + shop.inr(p["amount_stars"]) +
+                (" - UTR " + p["utr"] if p["utr"] else ""),
+    )
+    await call.answer()
+
+
 # ================= payments =================
 def pay_row(p) -> str:
-    mark = "↩️" if p["status"] == "refunded" else "✅"
-    return ("#" + str(p["id"]) + " " + mark + " " + esc(user_label(p)) + " · " + p["kind"] + " · " +
-            str(p["amount_stars"]) + "⭐ · " + fmt_dt(p["created_at"]))
+    return ("#" + str(p["id"]) + " " + STATUS_ICON.get(p["status"], "•") + " " + esc(user_label(p)) +
+            " · " + p["kind"] + " · " + shop.inr(p["amount_stars"]) + " · " + fmt_dt(p["created_at"]))
 
 
 async def show_payments(target, period: str, page: int):
@@ -190,36 +227,39 @@ async def cb_payment_detail(call: CallbackQuery):
     if not p:
         await call.answer("Not found", show_alert=True)
         return
+    pid = str(p["id"])
     text = (
-        "<b>Payment #" + str(p["id"]) + "</b>\n"
+        "<b>Payment #" + pid + "</b>\n"
         "User: " + esc(user_label(p)) + " (<code>" + str(p["user_id"]) + "</code>)\n"
         "Type: " + p["kind"] + "   Plan: " + esc(p["plan_name"]) + "\n"
-        "Amount: " + str(p["amount_stars"]) + " ⭐\n"
-        "Status: " + p["status"] + "\n"
+        "Amount: <b>" + shop.inr(p["amount_stars"]) + "</b>\n"
+        "Status: " + STATUS_ICON.get(p["status"], "") + " " + p["status"] + "\n"
         "Date: " + fmt_dt(p["created_at"]) + " IST\n"
-        "Telegram charge ID:\n<code>" + esc(p["charge_id"]) + "</code>"
+        "Order code: <code>" + esc(p["charge_id"]) + "</code>\n"
+        "UTR: " + ("<code>" + esc(p["utr"]) + "</code>" if p["utr"] else "not given")
     )
     rows = []
+    if p["status"] == "proof":
+        rows.append([("✅ Approve", "upi_ok:" + pid), ("❌ Reject", "upi_no:" + pid)])
+    if p["proof_file_id"]:
+        rows.append([("🖼 View screenshot", "a:ps:" + pid)])
     if p["status"] == "paid":
-        rows.append([("💸 Refund this payment", "a:rf:" + str(p["id"]))])
+        rows.append([("💸 Refund this payment", "a:rf:" + pid)])
     rows.append([("👤 View user", "a:u:" + str(p["user_id"])), ("⬅️ Payments", "a:pay:all:0")])
     await show(call, text, kb(rows))
 
 
-# ================= refunds =================
+# ================= refunds (manual: you return the money yourself) =================
 async def do_refund(bot: Bot, payment_id: int) -> str:
     p = await db.get_payment(payment_id)
     if not p:
         return "Payment not found."
     if p["status"] != "paid":
-        return "That payment is already refunded."
-    try:
-        await bot.refund_star_payment(user_id=p["user_id"], telegram_payment_charge_id=p["charge_id"])
-    except Exception as e:
-        return "❌ Telegram refused the refund: " + esc(e)
+        return "That payment is not in a refundable state (already refunded, or never approved)."
     await db.mark_refunded(payment_id)
-    msg = "✅ Payment #" + str(payment_id) + " refunded (" + str(p["amount_stars"]) + " ⭐ returned to the user)."
-    user_note = "💸 Your payment of " + str(p["amount_stars"]) + " ⭐ was refunded."
+    amount = shop.inr(p["amount_stars"])
+    msg = "✅ Payment #" + str(payment_id) + " marked as refunded (" + amount + ")."
+    user_note = "💸 Your payment of " + amount + " was refunded."
     if p["kind"] in ("plan", "rebuy") and not await db.owned_plans_list(p["user_id"]):
         if await links.remove_access(bot, p["user_id"]):
             msg += "\nAccess removed from the channel."
@@ -241,9 +281,15 @@ async def cb_refund_confirm(call: CallbackQuery):
         await call.answer("Not refundable.", show_alert=True)
         return
     extra = "\n⚠️ This also removes the user's channel access." if p["kind"] in ("plan", "rebuy") else ""
-    await show(call, "Refund payment <b>#" + str(pid) + "</b> (" + str(p["amount_stars"]) + " ⭐) to " +
-               esc(user_label(p)) + "?" + extra,
-               kb([[("✅ Yes, refund", "a:rfy:" + str(pid)), ("Cancel", "a:pd:" + str(pid))]]))
+    await show(
+        call,
+        "Refund payment <b>#" + str(pid) + "</b> (" + shop.inr(p["amount_stars"]) + ") to " +
+        esc(user_label(p)) + "?\n\n"
+        "1️⃣ First send the money back from your own UPI app. The bot cannot move money.\n"
+        "2️⃣ Then tap the button below to mark it refunded." + extra,
+        kb([[("✅ I've sent the money, mark refunded", "a:rfy:" + str(pid))],
+            [("Cancel", "a:pd:" + str(pid))]]),
+    )
 
 
 @router.callback_query(F.data.startswith("a:rfy:"))
@@ -257,7 +303,8 @@ async def cmd_refund(message: Message, command: CommandObject, bot: Bot):
     try:
         pid = int(command.args)
     except Exception:
-        await message.answer("Usage: /refund &lt;payment_id&gt;  (ids are in the Payments screen)")
+        await message.answer("Usage: /refund &lt;payment_id&gt;  (ids are in the Payments screen)\n"
+                             "Return the money from your UPI app first, then run this to mark it refunded.")
         return
     await message.answer(await do_refund(bot, pid))
 
@@ -269,10 +316,10 @@ async def cmd_setprice(message: Message, command: CommandObject):
         plan_id, price = (int(x) for x in command.args.split())
         assert price > 0
     except Exception:
-        await message.answer("Usage: /setprice &lt;plan_id&gt; &lt;stars&gt;\nExample: /setprice 1 183")
+        await message.answer("Usage: /setprice &lt;plan_id&gt; &lt;rupees&gt;\nExample: /setprice 1 299")
         return
     ok = await db.set_plan_price(plan_id, price)
-    await message.answer("Plan " + str(plan_id) + " price set to " + str(price) + " ⭐." if ok else "Plan not found.")
+    await message.answer("Plan " + str(plan_id) + " price set to " + shop.inr(price) + "." if ok else "Plan not found.")
 
 
 @router.message(Command("sendlink"))
@@ -310,9 +357,11 @@ async def cb_csv(call: CallbackQuery):
     period = call.data.split(":")[2]
     rows = await db.export_payments(since_for(period))
     data = _csv(
-        ["id", "date_ist", "user_id", "username", "name", "plan_id", "type", "stars", "status", "charge_id"],
+        ["id", "date_ist", "user_id", "username", "name", "plan_id", "type", "rupees", "status",
+         "order_code", "utr"],
         [[r["id"], fmt_dt(r["created_at"]), r["user_id"], r["username"] or "", r["first_name"] or "",
-          r["plan_id"], r["kind"], r["amount_stars"], r["status"], r["charge_id"]] for r in rows],
+          r["plan_id"], r["kind"], r["amount_stars"], r["status"], r["charge_id"], r["utr"] or ""]
+         for r in rows],
     )
     await call.message.answer_document(BufferedInputFile(data, filename="payments_" + period + ".csv"))
     await call.answer()
@@ -395,7 +444,9 @@ async def show_profile(target, bot: Bot, uid: int):
     rows = [[("🔗 Send free link", "a:ul:" + str(uid)), ("✉️ Message", "a:um:" + str(uid))]]
     for p in pays:
         if p["status"] == "paid":
-            rows.append([("💸 Refund #" + str(p["id"]) + " (" + str(p["amount_stars"]) + "⭐)", "a:rf:" + str(p["id"]))])
+            rows.append([("💸 Refund #" + str(p["id"]) + " (" + shop.inr(p["amount_stars"]) + ")", "a:rf:" + str(p["id"]))])
+        elif p["status"] == "proof":
+            rows.append([("🕒 Review #" + str(p["id"]) + " (" + shop.inr(p["amount_stars"]) + ")", "a:pd:" + str(p["id"]))])
     rows.append([("🚫 Revoke access", "a:ur:" + str(uid)), ("🏠 Menu", "a:menu")])
     await show(target, "\n".join(lines), kb(rows))
 
@@ -415,7 +466,7 @@ async def cb_user_link(call: CallbackQuery, bot: Bot):
 async def cb_revoke_confirm(call: CallbackQuery):
     uid = call.data.split(":")[2]
     await show(call, "Remove user <code>" + uid + "</code> from the channel and cancel their open links?\n"
-               "(Their payment record stays. Use Refund if you also want to return the money.)",
+               "(Their payment record stays. Use Refund if you also want to mark the money as returned.)",
                kb([[("✅ Yes, remove", "a:ury:" + uid), ("Cancel", "a:u:" + uid)]]))
 
 

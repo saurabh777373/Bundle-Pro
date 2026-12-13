@@ -102,30 +102,35 @@ def _make_qr_png(data: str) -> bytes:
     return buf.getvalue()
 
 
-def order_caption(order, title: str) -> str:
+def order_caption(order, title: str, access: str) -> str:
     amount = inr(order["amount_stars"])
     return (
-        "💳 <b>Pay " + amount + " via UPI</b>\n" + esc(title) + "\n\n"
-        "🧾 Order: <code>" + order["charge_id"] + "</code>\n\n"
-        "1️⃣ Scan this QR with any UPI app (GPay, PhonePe, Paytm, BHIM).\n"
-        "    Or pay to UPI ID: <code>" + esc(settings.upi_id) + "</code>\n\n"
+        "💳 <b>" + esc(title) + "</b>\n"
+        "⏳ Access: <b>" + esc(access) + "</b>\n"
+        "💰 Price: <b>" + amount + "</b>\n\n"
+        "1️⃣ Scan this QR with any UPI app\n\n"
         "2️⃣ Pay exactly <b>" + amount + "</b>.\n\n"
-        "3️⃣ Send the <b>payment screenshot</b> here in this chat "
-        "(or the 12-digit <b>UTR / transaction ID</b>).\n\n"
-        "⏳ This order is valid until " + fmt_dt(order["expires_at"]) + " IST.\n"
-        "✅ Your access link is sent right after we verify the payment."
+        "3️⃣ Come back here, tap <b>“I have made the payment”</b> and send your payment screenshot.\n\n"
+        "UPI ID (if the QR doesn't scan): <code>" + esc(settings.upi_id) + "</code>"
     )
 
 
-async def send_order_qr(bot, user_id: int, order, title: str) -> None:
-    png = await asyncio.to_thread(_make_qr_png, upi_uri(order["amount_stars"], order["charge_id"]))
+def order_keyboard(order) -> InlineKeyboardMarkup:
+    rows = [[InlineKeyboardButton(text="✅ I have made the payment",
+                                  callback_data="paid:" + str(order["id"]))]]
     url = _support_url()
-    markup = InlineKeyboardMarkup(
-        inline_keyboard=[[InlineKeyboardButton(text="📞 Need help?", url=url)]]
-    ) if url else None
+    if url:
+        rows.append([InlineKeyboardButton(text="📞 Contact support", url=url)])
+    rows.append([InlineKeyboardButton(text="⬅️ Back to plans", callback_data="plans")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+async def send_order_qr(bot, user_id: int, order, title: str) -> None:
+    access = "1 new single-use link" if order["kind"] == "link" else "Lifetime (no expiry)"
+    png = await asyncio.to_thread(_make_qr_png, upi_uri(order["amount_stars"], order["charge_id"]))
     await bot.send_photo(
         chat_id=user_id,
         photo=BufferedInputFile(png, filename="upi_qr.png"),
-        caption=order_caption(order, title),
-        reply_markup=markup,
+        caption=order_caption(order, title, access),
+        reply_markup=order_keyboard(order),
     )

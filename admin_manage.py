@@ -42,7 +42,7 @@ async def show_plans(target):
     for p in plans:
         icon = "✅" if p["active"] else "⏸"
         lines.append(icon + " #" + str(p["id"]) + " <b>" + esc(p["name"]) + "</b> - " +
-                     str(p["price_stars"]) + " ⭐ " + await shop.approx_inr(p["price_stars"]))
+                     shop.inr(p["price_stars"]))
         rows.append([("✏️ " + p["name"], "a:pl:" + str(p["id"]))])
     rows.append([("➕ New plan", "a:pln")])
     rows.append([("🏠 Menu", "a:menu")])
@@ -69,7 +69,7 @@ async def cb_plan_detail(call: CallbackQuery):
         return
     pid = str(p["id"])
     text = ("<b>Plan #" + pid + "</b>\nName: " + esc(p["name"]) + "\nDescription: " + esc(p["description"]) +
-            "\nPrice: " + str(p["price_stars"]) + " ⭐ " + await shop.approx_inr(p["price_stars"]) +
+            "\nPrice: " + shop.inr(p["price_stars"]) +
             "\nStatus: " + ("active" if p["active"] else "disabled"))
     await show(call, text, kb([
         [("Edit name", "a:ple:" + pid + ":name"), ("Edit description", "a:ple:" + pid + ":description")],
@@ -92,7 +92,7 @@ async def cb_plan_edit(call: CallbackQuery, state: FSMContext):
     _, _, pid, field = call.data.split(":")
     await state.set_state(PlanEdit.value)
     await state.update_data(pid=int(pid), field=field)
-    hint = " (a whole number of Stars)" if field == "price_stars" else ""
+    hint = " in rupees (a whole number, e.g. 299)" if field == "price_stars" else ""
     await call.message.answer("Send the new <b>" + field.replace("_stars", "") + "</b>" + hint + ". (/cancel to stop)")
     await call.answer()
 
@@ -103,7 +103,7 @@ async def plan_edit_value(message: Message, state: FSMContext):
     value = message.text.strip()
     if d["field"] == "price_stars":
         if not value.isdigit() or int(value) < 1:
-            await message.answer("Please send a whole number of Stars, 1 or more.")
+            await message.answer("Please send a whole number of rupees, 1 or more.")
             return
         value = int(value)
     await db.update_plan_field(d["pid"], d["field"], value)
@@ -132,13 +132,13 @@ async def plan_new_name(message: Message, state: FSMContext):
 async def plan_new_desc(message: Message, state: FSMContext):
     await state.update_data(desc=message.text.strip()[:250])
     await state.set_state(PlanNew.price)
-    await message.answer("Send the <b>price in Stars</b> (whole number).")
+    await message.answer("Send the <b>price in rupees</b> (whole number).")
 
 
 @router.message(PlanNew.price, F.text, TEXT)
 async def plan_new_price(message: Message, state: FSMContext):
     if not message.text.strip().isdigit() or int(message.text) < 1:
-        await message.answer("Please send a whole number of Stars, 1 or more.")
+        await message.answer("Please send a whole number of rupees, 1 or more.")
         return
     d = await state.get_data()
     pid = await db.create_plan(d["name"], d["desc"], int(message.text))
@@ -151,10 +151,10 @@ async def plan_new_price(message: Message, state: FSMContext):
 # SETTINGS
 # ====================================================================
 SETTING_DEFS = {
-    "link_price_stars": ("New-link price (Stars)", int, 1),
+    "link_price_stars": ("New-link price (₹)", int, 1),
     "link_expiry_hours": ("Link expiry (hours)", int, 1),
     "free_links_per_user": ("Free replacement links per purchase", int, 0),
-    "inr_per_star": ("₹ per Star (for estimates only)", float, 0.0),
+    "order_expiry_minutes": ("QR order validity (minutes)", int, 5),
 }
 
 
@@ -172,8 +172,11 @@ async def show_settings(target):
     on = await db.get_setting("reminders_enabled", "1") == "1"
     lines.append("Reminders: <b>" + ("ON" if on else "OFF") + "</b>")
     rows.append([("🔔 Reminders: " + ("ON → turn off" if on else "OFF → turn on"), "a:settog")])
-    lines += ["", "Plan prices are in 📦 Plans. The ₹49 link and ₹299 plan prices are set in Stars; "
-              "check the real ₹ cost on your phone and adjust."]
+    img = await db.get_setting("welcome_image", "")
+    lines += ["",
+              "Welcome image: <b>" + ("set" if img else "not set") + "</b>. "
+              "Change it with /setwelcome (send a photo with the caption starting /setwelcome).",
+              "Plan prices are in 📦 Plans."]
     rows.append([("🏠 Menu", "a:menu")])
     await show(target, "\n".join(lines), kb(rows))
 
@@ -243,7 +246,7 @@ async def show_offers(target):
         status = "🟢 live" if live else "⚪ ended"
         cap = "/" + str(o["max_uses"]) if o["max_uses"] else ""
         lines.append("#" + str(o["id"]) + " " + status + " - " + esc(o["plan_name"]) + ": " +
-                     str(o["plan_price"]) + " → <b>" + str(o["offer_price_stars"]) + " ⭐</b>, ends " +
+                     shop.inr(o["plan_price"]) + " → <b>" + shop.inr(o["offer_price_stars"]) + "</b>, ends " +
                      fmt_dt(o["ends_at"]) + ", used " + str(o["uses"]) + cap)
         if live:
             rows.append([("⏹ End #" + str(o["id"]), "a:oe:" + str(o["id"])),
@@ -277,7 +280,7 @@ async def cb_offer_end(call: CallbackQuery):
 @router.callback_query(F.data == "a:on")
 async def cb_offer_new(call: CallbackQuery):
     plans = await db.active_plans()
-    rows = [[(p["name"] + " (" + str(p["price_stars"]) + " ⭐)", "a:onp:" + str(p["id"]))] for p in plans]
+    rows = [[(p["name"] + " (" + shop.inr(p["price_stars"]) + ")", "a:onp:" + str(p["id"]))] for p in plans]
     rows.append([("Cancel", "a:offers")])
     await show(call, "Which plan is the offer for?", kb(rows))
 
@@ -287,8 +290,8 @@ async def cb_offer_plan(call: CallbackQuery, state: FSMContext):
     plan = await db.get_plan(int(call.data.split(":")[2]))
     await state.set_state(OfferNew.price)
     await state.update_data(plan_id=plan["id"], plan_price=plan["price_stars"])
-    await call.message.answer("Normal price is " + str(plan["price_stars"]) +
-                              " ⭐. Send the <b>offer price in Stars</b> (lower than that). (/cancel to stop)")
+    await call.message.answer("Normal price is " + shop.inr(plan["price_stars"]) +
+                              ". Send the <b>offer price in rupees</b> (lower than that). (/cancel to stop)")
     await call.answer()
 
 
@@ -297,7 +300,7 @@ async def offer_price(message: Message, state: FSMContext):
     d = await state.get_data()
     t = message.text.strip()
     if not t.isdigit() or not (1 <= int(t) < d["plan_price"]):
-        await message.answer("Send a whole number of Stars, at least 1 and below " + str(d["plan_price"]) + ".")
+        await message.answer("Send a whole number of rupees, at least 1 and below " + str(d["plan_price"]) + ".")
         return
     await state.update_data(price=int(t))
     await state.set_state(OfferNew.duration)

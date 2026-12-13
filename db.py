@@ -471,6 +471,7 @@ async def list_payments(limit: int, offset: int, since):
         SELECT p.*, u.first_name, u.last_name, u.username
         FROM payments p JOIN users u ON u.telegram_id = p.user_id
         WHERE ($3::timestamptz IS NULL OR p.created_at >= $3)
+          AND p.status NOT IN ('pending', 'expired')
         ORDER BY p.created_at DESC, p.id DESC LIMIT $1 OFFSET $2
         """,
         limit, offset, since,
@@ -479,7 +480,10 @@ async def list_payments(limit: int, offset: int, since):
 
 async def count_payments(since) -> int:
     return await pool.fetchval(
-        "SELECT COUNT(*) FROM payments WHERE ($1::timestamptz IS NULL OR created_at >= $1)", since
+        """SELECT COUNT(*) FROM payments
+           WHERE ($1::timestamptz IS NULL OR created_at >= $1)
+             AND status NOT IN ('pending', 'expired')""",
+        since,
     )
 
 
@@ -742,6 +746,7 @@ async def export_payments(since):
                p.kind, p.amount_stars, p.status, p.charge_id, p.utr
         FROM payments p JOIN users u ON u.telegram_id = p.user_id
         WHERE ($1::timestamptz IS NULL OR p.created_at >= $1)
+          AND p.status NOT IN ('pending', 'expired')
         ORDER BY p.created_at DESC
         """,
         since,
